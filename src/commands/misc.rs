@@ -202,6 +202,54 @@ pub fn completions(shell: clap_complete::Shell) -> Result<()> {
 #[allow(dead_code)]
 fn _status_is_used(_: Status) {}
 
+pub fn prompts() -> Result<()> {
+    let cwd = std::env::current_dir()?;
+    let root = crate::git::main_root(&cwd).ok();
+    let list = crate::prompts::list(root.as_deref());
+    if list.is_empty() {
+        println!("  No templates. Create .gmux/prompts/<name>.md using {{{{placeholders}}}}.");
+        return Ok(());
+    }
+    for (name, path) in list {
+        println!("  {name:<20} {}", path.display());
+    }
+    Ok(())
+}
+
+pub fn agents() -> Result<()> {
+    let env = crate::session::Env::load()?;
+    let mut rows: Vec<Vec<ui::Cell>> = Vec::new();
+    let mut names: Vec<String> = crate::config::BUILTIN_AGENTS
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    for k in env.cfg.agents.keys() {
+        if !names.contains(k) {
+            names.push(k.clone());
+        }
+    }
+    for n in names {
+        let cmd = env.cfg.resolve_agent(Some(&n))?;
+        let prog = cmd.split_whitespace().next().unwrap_or("").to_string();
+        let found = crate::util::which(&prog).is_some();
+        rows.push(vec![
+            ui::Cell::plain(n.clone()),
+            if found {
+                ui::Cell::colored("installed", ui::Color::Green)
+            } else {
+                ui::Cell::colored("not found", ui::Color::Yellow)
+            },
+            ui::Cell::plain(cmd),
+            ui::Cell::plain(env.cfg.resume_command(&prog)),
+        ]);
+    }
+    print!(
+        "{}",
+        ui::table(&["NAME", "STATE", "COMMAND", "RESUME"], &rows)
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
