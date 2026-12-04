@@ -246,6 +246,192 @@ pub fn delete_branch(repo: &Path, branch: &str, force: bool) -> Result<()> {
     out(repo, &["branch", if force { "-D" } else { "-d" }, branch]).map(|_| ())
 }
 
+// ---------------------------------------------------------------------------
+// Checkpoints: hidden snapshot commits (refs/gmux/ckpt/<id>/<ms>) that never
+// touch the branch, the real index or the working tree.
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Checkpoint {
+    pub refname: String,
+    pub sha: String,
+    pub time: i64,
+    pub subject: String,
+}
+
+const MAX_CHECKPOINTS: usize = 100;
+
+fn ckpt_prefix(id: &str) -> String {
+    format!("refs/gmux/ckpt/{id}/")
+}
+
+/// Newest first.
+pub fn checkpoints(dir: &Path, id: &str) -> Vec<Checkpoint> {
+    let prefix = ckpt_prefix(id);
+    let Some(text) = try_out(
+        dir,
+        &[
+            "for-each-ref",
+            "--sort=-refname",
+            "--format=%(refname)|%(objectname)|%(creatordate:unix)|%(subject)",
+            &prefix,
+        ],
+    ) else {
+        return Vec::new();
+    };
+    text.lines()
+        .filter_map(|l| {
+            let mut p = l.splitn(4, '|');
+            Some(Checkpoint {
+                refname: p.next()?.to_string(),
+                sha: p.next()?.to_string(),
+                time: p.next()?.parse().ok()?,
+                subject: p.next().unwrap_or("").to_string(),
+            })
+        })
+        .collect()
+}
+
+/// Snapshot everything in `dir` (tracked, staged and untracked-not-ignored)
+/// as a hidden commit. Returns `None` when nothing changed since HEAD or since
+/// the previous checkpoint.
+pub fn checkpoint(dir: &Path, id: &str, msg: &str) -> Result<Option<String>> {
+    let gitdir = PathBuf::from(out(dir, &["rev-parse", "--absolute-git-dir"])?);
+    let idx = gitdir.join(format!("gmux-ckpt-index-{}", std::process::id()));
+    let _ = std::fs::remove_file(&idx);
+    let with_index = |args: &[&str]| -> Result<String> {
+        Ok(run_ok(cmd(dir).env("GIT_INDEX_FILE", &idx).args(args))?
+            .trim()
+            .to_string())
+    };
+    let result: Result<Option<String>> = (|| {
+        let head = out(dir, &["rev-parse", "HEAD"])?;
+        let head_tree = out(dir, &["rev-parse", "HEAD^{tree}"])?;
+        with_index(&["read-tree", "HEAD"])?;
+        with_index(&["add", "-A"])?;
+        let tree = with_index(&["write-tree"])?;
+        if tree == head_tree {
+            return Ok(None);
+        }
+        let existing = checkpoints(dir, id);
+        if let Some(last) = existing.first() {
+            if try_out(dir, &["rev-parse", &format!("{}^{{tree}}", last.sha)]).as_deref()
+                == Some(&tree)
+                && try_out(dir, &["rev-parse", &format!("{}^", last.sha)]).as_deref() == Some(&head)
+            {
+                return Ok(None);
+            }
+        }
+        let commit = run_ok(
+            cmd(dir)
+                .env("GIT_AUTHOR_NAME", "gmux")
+                .env("GIT_AUTHOR_EMAIL", "gmux@localhost")
+                .env("GIT_COMMITTER_NAME", "gmux")
+                .env("GIT_COMMITTER_EMAIL", "gmux@localhost")
+                .args(["commit-tree", &tree, "-p", &head, "-m", msg]),
+        )?
+        .trim()
+        .to_string();
+        // Millisecond timestamp keeps refs sortable; the counter breaks ties.
+        let ms = chrono::Utc::now().timestamp_millis();
+        let name = format!("{}{ms:013}", ckpt_prefix(id));
+        out(dir, &["update-ref", &name, &commit])?;
+        for old in existing.iter().skip(MAX_CHECKPOINTS - 1) {
+            let _ = raw(dir, &["update-ref", "-d", &old.refname]);
+        }
+        Ok(Some(commit))
+    })();
+    let _ = std::fs::remove_file(&idx);
+    result
+}
+
+/// Put the working tree back exactly as it was at checkpoint `sha`, moving
+/// the branch back to the commit the snapshot was taken on. Callers should
+/// take a safety checkpoint first.
+pub fn restore_checkpoint(dir: &Path, sha: &str) -> Result<()> {
+    out(dir, &["clean", "-fdq"])?;
+    out(dir, &["reset", "-q", "--hard", sha])?;
+    out(dir, &["reset", "-q", "--mixed", &format!("{sha}^")])?;
+    Ok(())
+}
+
+pub fn delete_checkpoints(repo: &Path, id: &str) {
+    for c in checkpoints(repo, id) {
+        let _ = raw(repo, &["update-ref", "-d", &c.refname]);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Provenance notes
+// ---------------------------------------------------------------------------
+
+pub const NOTES_REF: &str = "gmux";
+
+/// Attach `note` (refs/notes/gmux) to every commit in `base..head`.
+pub fn annotate_range(repo: &Path, base: &str, head: &str, note: &str) -> Result<usize> {
+    let list = out(
+        repo,
+        &["rev-list", "--max-count=200", &format!("{base}..{head}")],
+    )?;
+    let mut n = 0;
+    for sha in list.lines().filter(|l| !l.is_empty()) {
+        let r = raw(
+            repo,
+            &[
+                "-c",
+                "user.name=gmux",
+                "-c",
+                "user.email=gmux@localhost",
+                "notes",
+                "--ref",
+                NOTES_REF,
+                "add",
+                "-f",
+                "-m",
+                note,
+                sha,
+            ],
+        )?;
+        if r.ok() {
+            n += 1;
+        }
+    }
+    Ok(n)
+}
+
+pub fn note_for(repo: &Path, rev: &str) -> Option<String> {
+    try_out(repo, &["notes", "--ref", NOTES_REF, "show", rev])
+}
+
+// ---------------------------------------------------------------------------
+// Sparse checkout and submodules for new worktrees
+// ---------------------------------------------------------------------------
+
+pub fn sparse_checkout(worktree: &Path, paths: &[String]) -> Result<()> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let v = version()?;
+    if v < (2, 37) {
+        bail!(
+            "sparse worktrees need git 2.37 or newer (found {}.{})",
+            v.0,
+            v.1
+        );
+    }
+    let mut args: Vec<&str> = vec!["sparse-checkout", "set", "--cone"];
+    args.extend(paths.iter().map(String::as_str));
+    out(worktree, &args).map(|_| ())
+}
+
+pub fn init_submodules(worktree: &Path) -> Result<bool> {
+    if !worktree.join(".gitmodules").is_file() {
+        return Ok(false);
+    }
+    out(worktree, &["submodule", "update", "--init", "--recursive"])?;
+    Ok(true)
+}
+
 /// True when the working tree has any change, including untracked files.
 pub fn is_dirty(dir: &Path) -> Result<bool> {
     Ok(!out(dir, &["status", "--porcelain"])?.is_empty())

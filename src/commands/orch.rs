@@ -197,6 +197,7 @@ pub fn batch(
             needs,
             then: t.then.clone(),
             max_parallel,
+            sparse: Vec::new(),
         };
         let sessions = session::launch(&env, &opts)
             .with_context(|| format!("task '{}' could not be launched", t.name))?;

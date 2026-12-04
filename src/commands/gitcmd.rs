@@ -218,6 +218,42 @@ pub fn run(a: GitArgs) -> Result<()> {
         GitCmd::Conflicts => conflicts(dir),
         GitCmd::Resolve { file, take } => resolve(dir, &file, take),
         GitCmd::Pr { title, body, draft } => pr(dir, title, body, draft),
+        GitCmd::Bisect { args } => {
+            let mut a: Vec<&str> = vec!["bisect"];
+            a.extend(args.iter().map(String::as_str));
+            run_git(dir, &a)
+        }
+        GitCmd::Revert { rev, no_commit } => {
+            let mut a = vec!["revert", "--no-edit"];
+            if no_commit {
+                a.push("--no-commit");
+            }
+            a.push(&rev);
+            run_git(dir, &a)
+        }
+        GitCmd::CherryPick { revs } => {
+            let mut a: Vec<&str> = vec!["cherry-pick"];
+            a.extend(revs.iter().map(String::as_str));
+            run_git(dir, &a)
+        }
+        GitCmd::Fixup { rev, squash } => {
+            run_git(dir, &["commit", "--fixup", &rev])?;
+            if squash {
+                let parent = format!("{rev}^");
+                let o = git::cmd(dir)
+                    .env("GIT_SEQUENCE_EDITOR", "true")
+                    .args(["rebase", "-i", "--autosquash", &parent])
+                    .output()?;
+                if !o.status.success() {
+                    let _ = git::raw(dir, &["rebase", "--abort"]);
+                    bail!(
+                        "autosquash failed and was aborted: {}",
+                        String::from_utf8_lossy(&o.stderr).trim()
+                    );
+                }
+            }
+            Ok(())
+        }
         GitCmd::PruneBranches { dry_run } => prune_branches(&env, dir, dry_run),
     }
 }

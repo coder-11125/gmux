@@ -371,6 +371,7 @@ pub fn finish(a: FinishArgs) -> Result<()> {
         rebase: a.rebase,
         paths: a.paths.clone(),
         draft: a.draft,
+        no_hooks: a.no_hooks,
         no_ff: a.no_ff,
         message: a.message.clone(),
     };

@@ -71,6 +71,8 @@ pub struct LaunchOpts {
     pub then: Vec<String>,
     /// Start queued when more than this many agents already run.
     pub max_parallel: Option<usize>,
+    /// Sparse-checkout these directories in the new worktrees.
+    pub sparse: Vec<String>,
 }
 
 pub fn check_tmux() -> Result<()> {
@@ -176,6 +178,23 @@ pub fn launch(env: &Env, opts: &LaunchOpts) -> Result<Vec<Session>> {
             git::worktree_add(&repo_root, &worktree, &branch, &base_commit)
                 .with_context(|| format!("cannot create worktree for {branch}"))?;
             let worktree = canon(&worktree);
+            let sparse: &[String] = if opts.sparse.is_empty() {
+                &env.cfg.sparse
+            } else {
+                &opts.sparse
+            };
+            if let Err(e) = git::sparse_checkout(&worktree, sparse) {
+                let _ = git::worktree_remove(&repo_root, &worktree, true);
+                let _ = git::delete_branch(&repo_root, &branch, true);
+                return Err(e);
+            }
+            if env.cfg.submodules {
+                match git::init_submodules(&worktree) {
+                    Ok(true) => ui::tag("submod", "initialised submodules"),
+                    Ok(false) => {}
+                    Err(e) => ui::warn(format!("submodules not initialised: {e:#}")),
+                }
+            }
             let rec = Session {
                 id: id.clone(),
                 name: opts.name.clone(),
@@ -593,6 +612,12 @@ pub fn rollback(env: &Env, sessions: &[Session]) {
 
 /// Called by the pane wrapper (`gmux _exit`) when an agent exits.
 pub fn record_exit(env: &Env, id: &str, code: i32) -> Result<()> {
+    // Snapshot first, so anyone who sees the new status can rely on it.
+    if let Some(s) = env.store.get(id)? {
+        if env.cfg_for(&s).checkpoint_secs().is_some() && s.worktree.is_dir() {
+            let _ = git::checkpoint(&s.worktree, &s.id, "gmux: agent exited");
+        }
+    }
     let (updated, advance) = env.store.modify(|st| {
         Ok(match st.sessions.iter_mut().find(|s| s.id == id) {
             None => (None, false),
@@ -738,6 +763,8 @@ pub struct FinishOpts {
     pub paths: Vec<String>,
     /// Open pull requests as drafts.
     pub draft: bool,
+    /// Skip git hooks for the auto-commit.
+    pub no_hooks: bool,
 }
 
 impl Default for FinishOpts {
@@ -753,6 +780,7 @@ impl Default for FinishOpts {
             rebase: false,
             paths: Vec::new(),
             draft: false,
+            no_hooks: false,
         }
     }
 }
@@ -908,12 +936,48 @@ fn commit_stray_work(env: &Env, s: &Session, cfg: &Config, opts: &FinishOpts) ->
             .clone()
             .unwrap_or_else(|| cfg.commit_message_for(&s.name));
         git::out(&s.worktree, &["add", "-A"])?;
-        git::out(&s.worktree, &["commit", "-m", &msg])
+        let trailer = provenance_text(s, "Gmux-");
+        let mut args = vec!["commit"];
+        if opts.no_hooks {
+            args.push("--no-verify");
+        }
+        args.extend(["-m", &msg]);
+        if cfg.provenance {
+            args.extend(["-m", &trailer]);
+        }
+        git::out(&s.worktree, &args)
             .context("auto-commit failed (is user.name/user.email configured, or did a pre-commit hook fail?)")?;
         ui::tag("commit", format!("{} — {msg}", s.id));
         hooks::fire(cfg, "git-commit", &HookCtx::for_session(s));
     }
     Ok(())
+}
+
+/// `Gmux-Session: ...` style lines (trailers) or `gmux-session: ...` (notes).
+pub fn provenance_text(s: &Session, prefix: &str) -> String {
+    let first: String = s
+        .prompt
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("")
+        .chars()
+        .take(200)
+        .collect();
+    let key = |k: &str| {
+        if prefix.chars().next().is_some_and(char::is_uppercase) {
+            format!("{prefix}{k}")
+        } else {
+            format!("{prefix}{}", k.to_lowercase())
+        }
+    };
+    format!(
+        "{}: {}\n{}: {}\n{}: {first}",
+        key("Session"),
+        s.id,
+        key("Agent"),
+        crate::commands::sessions::agent_label(&s.agent),
+        key("Prompt")
+    )
 }
 
 fn rebase_onto_base(s: &Session) -> Result<()> {
@@ -1141,6 +1205,11 @@ fn merge_session(env: &Env, s: &Session, squash: bool, opts: &FinishOpts) -> Res
         ui::tag("verify", format!("{} passed", s.id));
     }
 
+    if cfg.provenance {
+        let note = provenance_text(s, "gmux-");
+        let _ = git::annotate_range(repo, &s.base_commit, &s.branch, &note);
+    }
+
     // 2. Find where the base branch is checked out; refuse to guess.
     let target = merge_target(s)?;
 
@@ -1217,6 +1286,7 @@ pub fn teardown(env: &Env, s: &Session) -> Result<()> {
         }
     }
     git::worktree_prune(&s.repo_root);
+    git::delete_checkpoints(&s.repo_root, &s.id);
     if git::branch_exists(&s.repo_root, &s.branch) {
         // -D: `git branch -d` judges "merged" against the repo root's HEAD,
         // which need not be the base branch we merged into.

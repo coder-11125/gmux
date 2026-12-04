@@ -84,8 +84,18 @@ pub fn tick(env: &Env, id: &str) -> Result<Tick> {
         }
     }
 
-    let text = env.tmux.capture_pane(&s.pane_id, 200).unwrap_or_default();
     let now = Utc::now();
+    if let Some(every) = cfg.checkpoint_secs() {
+        let due = s
+            .last_checkpoint
+            .map(|t| (now - t).num_seconds() >= every as i64)
+            .unwrap_or(true);
+        if due && s.worktree.is_dir() {
+            let _ = crate::git::checkpoint(&s.worktree, &s.id, "gmux: automatic checkpoint");
+            let _ = env.store.update(&s.id, |r| r.last_checkpoint = Some(now));
+        }
+    }
+    let text = env.tmux.capture_pane(&s.pane_id, 200).unwrap_or_default();
     let h = hash_text(&text);
     let mut waiting = s.waiting;
     let mut last_activity = s.last_activity.unwrap_or(now);

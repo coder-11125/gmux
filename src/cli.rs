@@ -76,6 +76,9 @@ pub struct LaunchArgs {
     /// Do not start until these sessions are done (their work is merged in)
     #[arg(long = "needs", value_name = "SESSION")]
     pub needs: Vec<String>,
+    /// Keep only these directories in the new worktrees (sparse checkout)
+    #[arg(long, value_name = "DIR")]
+    pub sparse: Vec<String>,
     /// Stop agents that run longer than this (e.g. 30m, 2h)
     #[arg(long, value_name = "DURATION")]
     pub timeout: Option<String>,
@@ -124,6 +127,8 @@ impl AgentArgs {
     }
 }
 
+// Parsed once at startup; boxing the big variants would only add noise.
+#[allow(clippy::large_enum_variant)]
 #[derive(Subcommand, Debug)]
 pub enum Command {
     /// Launch agents (same as `gmux <session> <prompt>`)
@@ -357,6 +362,26 @@ pub enum Command {
         #[command(flatten)]
         launch: AgentArgs,
     },
+    /// Snapshot a session's worktree now (hidden commit; never touches the branch)
+    Checkpoint {
+        session: String,
+        #[arg(short, long, default_value = "gmux: manual checkpoint")]
+        message: String,
+    },
+    /// List a session's checkpoints, newest first
+    Checkpoints { session: String },
+    /// Restore a session's worktree to a checkpoint (undoable: it snapshots first)
+    Undo {
+        session: String,
+        /// 1 = newest checkpoint; or a commit hash prefix
+        #[arg(default_value = "1")]
+        which: String,
+    },
+    /// Show which session and agent produced a commit
+    Provenance {
+        /// Commit (default HEAD)
+        rev: Option<String>,
+    },
     /// List prompt templates
     Prompts,
     /// List agent presets and whether they are installed
@@ -420,6 +445,9 @@ pub struct FinishArgs {
     /// Skip the configured verify commands
     #[arg(long)]
     pub no_verify: bool,
+    /// Skip git hooks (pre-commit) for the auto-commit
+    #[arg(long)]
+    pub no_hooks: bool,
     /// Always create a merge commit
     #[arg(long)]
     pub no_ff: bool,
@@ -529,6 +557,30 @@ pub enum GitCmd {
         body: Option<String>,
         #[arg(long)]
         draft: bool,
+    },
+    /// Binary-search for the commit that broke something (passes args to git bisect)
+    Bisect {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
+        args: Vec<String>,
+    },
+    /// Revert a commit with a new commit
+    Revert {
+        rev: String,
+        /// Stage the revert without committing
+        #[arg(long)]
+        no_commit: bool,
+    },
+    /// Cherry-pick commits onto the current branch
+    CherryPick {
+        #[arg(required = true)]
+        revs: Vec<String>,
+    },
+    /// Create a fixup commit for an earlier commit (and optionally squash it in)
+    Fixup {
+        rev: String,
+        /// Also run an autosquash rebase
+        #[arg(long)]
+        squash: bool,
     },
     /// Delete local gmux-* branches that are fully merged
     PruneBranches {

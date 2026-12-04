@@ -1120,9 +1120,9 @@ impl Fx {
 #[test]
 fn supervisor_flags_an_agent_that_is_waiting_for_you() {
     let fx = Fx::new();
-    let o = fx.gmux_supervised(&["ask", "go", "-A", &fx.agent("ask.sh")]);
+    let o = fx.gmux_supervised(&["needy", "go", "-A", &fx.agent("ask.sh")]);
     assert!(o.status.success(), "{}", err(&o));
-    let s = fx.wait_field("ask-", "waiting", Value::Bool(true));
+    let s = fx.wait_field("needy-", "waiting", Value::Bool(true));
     assert_eq!(s["status"], "running");
     let table = fx.gmux_ok(&["list"]);
     assert!(table.contains("waiting"), "{table}");
@@ -1664,5 +1664,197 @@ fn issue_and_review_pr_build_prompts_from_github() {
             .join("pr.txt")
             .exists(),
         "the PR's code is checked out in the worktree"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Git depth: checkpoints, provenance, sparse worktrees, submodules, helpers
+// ---------------------------------------------------------------------------
+
+fn wt_of(s: &Value) -> PathBuf {
+    PathBuf::from(s["worktree"].as_str().unwrap())
+}
+
+#[test]
+fn checkpoints_snapshot_without_touching_the_branch_and_undo_is_undoable() {
+    let fx = Fx::new();
+    fx.gmux_ok(&["ck", "first", "-A", &fx.agent("dirty.sh")]);
+    let s = fx.wait_status("ck-", "done");
+    let id = id_of(&s);
+    let wt = wt_of(&s);
+    let head_before = fx.git(&wt, &["rev-parse", "HEAD"]);
+
+    // The agent's exit already took one automatic checkpoint.
+    assert!(fx.gmux_ok(&["checkpoints", &id]).contains("agent exited"));
+    std::fs::write(wt.join("agent-output.txt"), "second").unwrap();
+    std::fs::write(wt.join("extra.txt"), "new file").unwrap();
+    fx.gmux_ok(&["checkpoint", &id, "-m", "mid-way"]);
+    assert_eq!(
+        fx.git(&wt, &["rev-parse", "HEAD"]),
+        head_before,
+        "branch untouched"
+    );
+    assert!(fx.git(&wt, &["log", "--oneline"]).lines().count() == 1);
+
+    std::fs::write(wt.join("agent-output.txt"), "third").unwrap();
+    std::fs::remove_file(wt.join("extra.txt")).unwrap();
+    // Newest checkpoint is "mid-way".
+    fx.gmux_ok(&["undo", &id]);
+    assert_eq!(
+        std::fs::read_to_string(wt.join("agent-output.txt")).unwrap(),
+        "second"
+    );
+    assert!(wt.join("extra.txt").exists(), "deleted file restored");
+
+    // The undo saved the state it replaced ("third"), so it can be undone.
+    let list = fx.gmux_ok(&["checkpoints", &id]);
+    assert!(list.contains("before undo"), "{list}");
+    fx.gmux_ok(&["undo", &id, "1"]);
+    assert_eq!(
+        std::fs::read_to_string(wt.join("agent-output.txt")).unwrap(),
+        "third"
+    );
+    assert!(!wt.join("extra.txt").exists());
+}
+
+#[test]
+fn undo_can_rewind_commits_the_agent_made_after_a_checkpoint() {
+    let fx = Fx::new();
+    fx.gmux_ok(&["rw", "v1", "-A", &fx.agent("dirty.sh")]);
+    let s = fx.wait_status("rw-", "done");
+    let id = id_of(&s);
+    let wt = wt_of(&s);
+    let base = s["base_commit"].as_str().unwrap().to_string();
+    fx.gmux_ok(&["checkpoint", &id, "-m", "before commit"]);
+    sh(&wt, "git add -A && git commit -qm 'agent commit'");
+    assert_ne!(fx.git(&wt, &["rev-parse", "HEAD"]), base);
+    fx.gmux_ok(&["undo", &id, "1"]);
+    assert_eq!(fx.git(&wt, &["rev-parse", "HEAD"]), base, "commit rewound");
+    assert_eq!(
+        std::fs::read_to_string(wt.join("agent-output.txt")).unwrap(),
+        "v1"
+    );
+}
+
+#[test]
+fn checkpoint_refs_are_removed_with_the_session() {
+    let fx = Fx::new();
+    fx.gmux_ok(&["gone", "x", "-A", &fx.agent("dirty.sh")]);
+    let s = fx.wait_status("gone-", "done");
+    assert!(!fx
+        .git(&fx.repo, &["for-each-ref", "refs/gmux/ckpt/"])
+        .is_empty());
+    fx.gmux_ok(&["kill", &id_of(&s), "--yes"]);
+    assert!(fx
+        .git(&fx.repo, &["for-each-ref", "refs/gmux/ckpt/"])
+        .is_empty());
+}
+
+#[test]
+fn provenance_is_recorded_in_notes_and_trailers() {
+    let fx = Fx::new();
+    fx.gmux_ok(&["prov", "Do the thing", "-A", &fx.agent("ok.sh")]);
+    let s = fx.wait_status("prov-", "done");
+    fx.gmux_ok(&["finish", &id_of(&s), "--merge"]);
+    let note = fx.gmux_ok(&["provenance"]);
+    assert!(
+        note.contains(&format!("gmux-session: {}", id_of(&s))),
+        "{note}"
+    );
+    assert!(note.contains("gmux-prompt: Do the thing"), "{note}");
+
+    fx.gmux_ok(&["prov2", "x", "-A", &fx.agent("dirty.sh")]);
+    let s = fx.wait_status("prov2-", "done");
+    fx.gmux_ok(&["finish", &id_of(&s), "--merge"]);
+    let msg = fx.git(&fx.repo, &["log", "-1", "--format=%B"]);
+    assert!(msg.contains("Gmux-Session: prov2-"), "{msg}");
+}
+
+#[test]
+fn sparse_worktrees_keep_only_the_requested_directories() {
+    let fx = Fx::new();
+    sh(
+        &fx.repo,
+        "mkdir a b && echo a > a/x.txt && echo b > b/y.txt && git add -A && git commit -qm dirs",
+    );
+    fx.gmux_ok(&["sp", "x", "-A", &fx.agent("dirty.sh"), "--sparse", "a"]);
+    let s = fx.wait_status("sp-", "done");
+    let wt = wt_of(&s);
+    assert!(wt.join("a/x.txt").exists());
+    assert!(
+        !wt.join("b/y.txt").exists(),
+        "b/ is not checked out in the worktree"
+    );
+    assert!(
+        fx.repo.join("b/y.txt").exists(),
+        "main checkout is unaffected"
+    );
+}
+
+#[test]
+fn submodules_are_initialised_in_new_worktrees() {
+    let fx = Fx::new();
+    let sub = fx.root.join("subrepo");
+    std::fs::create_dir_all(&sub).unwrap();
+    sh(
+        &sub,
+        "git init -q -b main && echo s > s.txt && git add -A && git commit -qm sub",
+    );
+    let allow = |c: &mut Command| {
+        c.env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_KEY_0", "protocol.file.allow")
+            .env("GIT_CONFIG_VALUE_0", "always");
+    };
+    let mut add = Command::new("git");
+    add.current_dir(&fx.repo).args([
+        "submodule",
+        "add",
+        "-q",
+        sub.to_str().unwrap(),
+        "vendor/sub",
+    ]);
+    allow(&mut add);
+    assert!(add.status().unwrap().success());
+    sh(&fx.repo, "git commit -qm 'add submodule'");
+
+    let mut c = fx.cmd_in(&fx.repo);
+    allow(&mut c);
+    let o = c
+        .args(["sm", "x", "-A", &fx.agent("dirty.sh")])
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}{}", out(&o), err(&o));
+    let s = fx.wait_status("sm-", "done");
+    assert!(wt_of(&s).join("vendor/sub/s.txt").exists());
+}
+
+#[test]
+fn git_revert_cherry_pick_and_fixup() {
+    let fx = Fx::new();
+    sh(&fx.repo, "echo one > one.txt && git add -A && git commit -qm one && echo two > two.txt && git add -A && git commit -qm two");
+    fx.gmux_ok(&["git", "revert", "HEAD"]);
+    assert!(!fx.repo.join("two.txt").exists());
+    assert!(fx
+        .git(&fx.repo, &["log", "-1", "--format=%s"])
+        .starts_with("Revert"));
+
+    sh(&fx.repo, "git checkout -q -b side && echo s > side.txt && git add -A && git commit -qm side && git checkout -q main");
+    let side = fx.git(&fx.repo, &["rev-parse", "side"]);
+    fx.gmux_ok(&["git", "cherry-pick", &side]);
+    assert!(fx.repo.join("side.txt").exists());
+
+    let one = fx.git(&fx.repo, &["log", "--format=%H", "--grep=^one$"]);
+    std::fs::write(fx.repo.join("one.txt"), "one fixed").unwrap();
+    sh(&fx.repo, "git add one.txt");
+    let before = fx.git(&fx.repo, &["rev-list", "--count", "HEAD"]);
+    fx.gmux_ok(&["git", "fixup", &one, "--squash"]);
+    let after = fx.git(&fx.repo, &["rev-list", "--count", "HEAD"]);
+    assert_eq!(
+        before, after,
+        "the fixup commit was squashed into its target"
+    );
+    assert_eq!(
+        std::fs::read_to_string(fx.repo.join("one.txt")).unwrap(),
+        "one fixed"
     );
 }

@@ -3,6 +3,7 @@
 pub mod diff;
 pub mod doctor;
 pub mod gitcmd;
+pub mod history;
 pub mod land;
 pub mod launch;
 pub mod misc;
@@ -120,6 +121,10 @@ pub fn run(cli: Cli) -> Result<()> {
         }) => land::review(&session, list, reject, hunks),
         Some(Command::Issue { number, launch }) => land::issue(number, launch.into_launch()),
         Some(Command::ReviewPr { number, launch }) => land::review_pr(number, launch.into_launch()),
+        Some(Command::Checkpoint { session, message }) => history::checkpoint(&session, &message),
+        Some(Command::Checkpoints { session }) => history::checkpoints(&session),
+        Some(Command::Undo { session, which }) => history::undo(&session, &which),
+        Some(Command::Provenance { rev }) => history::provenance(rev.as_deref()),
         Some(Command::Prompts) => misc::prompts(),
         Some(Command::Agents) => misc::agents(),
         Some(Command::Watch { once }) => sessions::watch(once),

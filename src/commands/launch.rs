@@ -83,6 +83,7 @@ pub fn run(a: LaunchArgs) -> Result<()> {
         needs: resolve_needs(&env, &a.needs)?,
         then: a.then.clone(),
         max_parallel: a.max_parallel,
+        sparse: a.sparse.clone(),
     };
     let sessions = session::launch(&env, &opts)?;
     ui::ok(format!(

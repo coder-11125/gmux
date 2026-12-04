@@ -171,6 +171,14 @@ pub struct Config {
     pub max_parallel: Option<usize>,
     /// How to resume an agent, keyed by program name (`claude`) — `{prompt}` allowed.
     pub resume: BTreeMap<String, String>,
+    /// Snapshot each running session's worktree this often ("5m"; "off" disables).
+    pub checkpoint: Option<String>,
+    /// Record session/agent/prompt in git notes and commit trailers.
+    pub provenance: bool,
+    /// Initialise submodules in new worktrees.
+    pub submodules: bool,
+    /// Directories to keep in new worktrees (sparse checkout, cone mode).
+    pub sparse: Vec<String>,
     /// Text prepended to every prompt (project rules).
     pub context: Option<String>,
     /// File (relative to the repo root) prepended to every prompt.
@@ -202,6 +210,10 @@ impl Default for Config {
             max_cost: None,
             max_parallel: None,
             resume: BTreeMap::new(),
+            checkpoint: Some("5m".into()),
+            provenance: true,
+            submodules: true,
+            sparse: Vec::new(),
             context: None,
             context_file: None,
         }
@@ -302,6 +314,14 @@ impl Config {
     }
 
     /// Project context (inline text and/or file) followed by the prompt.
+    /// Seconds between automatic checkpoints, if enabled.
+    pub fn checkpoint_secs(&self) -> Option<u64> {
+        match self.checkpoint.as_deref() {
+            None | Some("off") | Some("") => None,
+            Some(t) => crate::util::parse_duration(t).ok(),
+        }
+    }
+
     pub fn with_context(&self, repo_root: &Path, prompt: &str) -> String {
         let mut parts: Vec<String> = Vec::new();
         if let Some(f) = &self.context_file {
