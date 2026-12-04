@@ -715,6 +715,8 @@ pub enum Action {
     Squash,
     Discard,
     Keep,
+    /// Push the branch and open a pull request with `gh`; the session stays.
+    Pr,
 }
 
 #[derive(Debug, Clone)]
@@ -730,6 +732,12 @@ pub struct FinishOpts {
     pub verify: bool,
     pub no_ff: bool,
     pub message: Option<String>,
+    /// Rebase onto the current base branch before merging (merge-queue style).
+    pub rebase: bool,
+    /// Take only these paths from the session (the session is kept).
+    pub paths: Vec<String>,
+    /// Open pull requests as drafts.
+    pub draft: bool,
 }
 
 impl Default for FinishOpts {
@@ -742,6 +750,9 @@ impl Default for FinishOpts {
             verify: true,
             no_ff: false,
             message: None,
+            rebase: false,
+            paths: Vec::new(),
+            draft: false,
         }
     }
 }
@@ -845,6 +856,14 @@ pub fn finish(env: &Env, s: &Session, opts: &FinishOpts) -> Result<Outcome> {
             dispatch_queue(env)?;
             Ok(Outcome::Discarded)
         }
+        Action::Pr => {
+            open_pr(env, &s, opts)?;
+            Ok(Outcome::Kept)
+        }
+        Action::Merge | Action::Squash if !opts.paths.is_empty() => {
+            take_paths(env, &s, opts)?;
+            Ok(Outcome::Kept)
+        }
         Action::Merge | Action::Squash => {
             merge_session(env, &s, action == Action::Squash, opts)?;
             dispatch_queue(env)?;
@@ -874,18 +893,8 @@ fn ask_action(s: &Session) -> Result<Action> {
     })
 }
 
-fn merge_session(env: &Env, s: &Session, squash: bool, opts: &FinishOpts) -> Result<()> {
-    let cfg = env.cfg_for(s);
-    let repo = &s.repo_root;
-
-    if !git::branch_exists(repo, &s.branch) {
-        bail!(
-            "branch '{}' no longer exists; nothing to merge (try `gmux doctor`)",
-            s.branch
-        );
-    }
-
-    // 1. Commit stray work so it is part of the merge instead of being lost.
+fn commit_stray_work(env: &Env, s: &Session, cfg: &Config, opts: &FinishOpts) -> Result<()> {
+    let _ = env;
     if s.worktree.is_dir() && git::is_dirty(&s.worktree)? {
         if !opts.commit {
             bail!(
@@ -902,8 +911,209 @@ fn merge_session(env: &Env, s: &Session, squash: bool, opts: &FinishOpts) -> Res
         git::out(&s.worktree, &["commit", "-m", &msg])
             .context("auto-commit failed (is user.name/user.email configured, or did a pre-commit hook fail?)")?;
         ui::tag("commit", format!("{} — {msg}", s.id));
-        hooks::fire(&cfg, "git-commit", &HookCtx::for_session(s));
+        hooks::fire(cfg, "git-commit", &HookCtx::for_session(s));
     }
+    Ok(())
+}
+
+fn rebase_onto_base(s: &Session) -> Result<()> {
+    ui::tag("rebase", format!("{} onto {}", s.id, s.base_branch));
+    let r = git::raw(&s.worktree, &["rebase", &s.base_branch])?;
+    if !r.ok() {
+        let files = git::conflicted_files(&s.worktree);
+        let _ = git::raw(&s.worktree, &["rebase", "--abort"]);
+        bail!(
+            "{}: cannot rebase onto {} ({} conflicting file(s): {}); the rebase was aborted",
+            s.id,
+            s.base_branch,
+            files.len(),
+            files.join(", ")
+        );
+    }
+    Ok(())
+}
+
+fn verify_gate(env: &Env, s: &Session, cfg: &Config, opts: &FinishOpts) -> Result<()> {
+    if opts.verify && !cfg.verify.is_empty() {
+        let out = verify::run(cfg, s)?;
+        env.store.update(&s.id, |r| r.verified = Some(out.ok)).ok();
+        if !out.ok {
+            bail!(
+                "{}: verification failed ({}); not continuing. Output:\n{}\n(fix it, or skip with --no-verify)",
+                s.id,
+                out.failed_cmd.unwrap_or_default(),
+                out.output
+            );
+        }
+        ui::tag("verify", format!("{} passed", s.id));
+    }
+    Ok(())
+}
+
+/// Locate the checkout of the base branch and make sure merging there is safe.
+fn merge_target(s: &Session) -> Result<PathBuf> {
+    let target = git::worktree_for_branch(&s.repo_root, &s.base_branch)?.ok_or_else(|| {
+        anyhow!(
+            "base branch '{}' is not checked out in any worktree, so there is nowhere to merge.\n\
+             Check it out in your repository, or merge manually: git merge {}",
+            s.base_branch,
+            s.branch
+        )
+    })?;
+    if let Some(op) = git::operation_in_progress(&target) {
+        bail!(
+            "{} has a {op:?} in progress; finish or abort it first",
+            target.display()
+        );
+    }
+    if git::has_tracked_changes(&target)? {
+        bail!(
+            "{} has uncommitted changes to tracked files; commit or stash them before merging",
+            target.display()
+        );
+    }
+    Ok(target)
+}
+
+/// Take only `opts.paths` from the session's branch into the base checkout.
+fn take_paths(env: &Env, s: &Session, opts: &FinishOpts) -> Result<()> {
+    let cfg = env.cfg_for(s);
+    commit_stray_work(env, s, &cfg, opts)?;
+    verify_gate(env, s, &cfg, opts)?;
+    let target = merge_target(s)?;
+    let mut args: Vec<&str> = vec!["checkout", &s.branch, "--"];
+    args.extend(opts.paths.iter().map(String::as_str));
+    let r = git::raw(&target, &args)?;
+    if !r.ok() {
+        bail!(
+            "{}: cannot take those paths: {}",
+            s.id,
+            r.stderr.trim().lines().last().unwrap_or("unknown error")
+        );
+    }
+    let msg = opts
+        .message
+        .clone()
+        .unwrap_or_else(|| format!("gmux: take {} from {}", opts.paths.join(", "), s.id));
+    if git::raw(&target, &["diff", "--cached", "--quiet"])?.ok() {
+        ui::tag(
+            "take",
+            format!("{}: those paths already match {}", s.id, s.base_branch),
+        );
+    } else {
+        git::out(&target, &["commit", "-m", &msg])?;
+        hooks::fire(&cfg, "git-merge", &HookCtx::for_session(s));
+        ui::ok(format!(
+            "took {} from {} into {}; the session was kept",
+            opts.paths.join(", "),
+            s.id,
+            s.base_branch
+        ));
+    }
+    Ok(())
+}
+
+/// Push the branch and open a pull request. The session stays in place.
+fn open_pr(env: &Env, s: &Session, opts: &FinishOpts) -> Result<()> {
+    let cfg = env.cfg_for(s);
+    if util::which("gh").is_none() {
+        bail!("the GitHub CLI (`gh`) is required for --pr: https://cli.github.com");
+    }
+    commit_stray_work(env, s, &cfg, opts)?;
+    verify_gate(env, s, &cfg, opts)?;
+    if git::commits_between(&s.repo_root, &s.base_commit, &s.branch)? == 0 {
+        bail!(
+            "{}: nothing to propose, the branch has no new commits",
+            s.id
+        );
+    }
+    ui::tag("push", format!("{} → origin", s.branch));
+    let code = git::pass(&s.worktree, &["push", "-u", "origin", &s.branch])?;
+    if code != 0 {
+        bail!("git push failed (exit {code})");
+    }
+    let title = pr_title(&s.prompt, &s.name);
+    let body = pr_body(s);
+    let mut c = std::process::Command::new("gh");
+    c.current_dir(&s.worktree).args([
+        "pr", "create", "--head", &s.branch, "--title", &title, "--body", &body,
+    ]);
+    if !s.base_branch.starts_with("refs/") {
+        c.args(["--base", &s.base_branch]);
+    }
+    if opts.draft {
+        c.arg("--draft");
+    }
+    let code = util::passthrough(&mut c)?;
+    if code != 0 {
+        bail!("gh pr create failed (exit {code})");
+    }
+    env.store.append_history(s, "pr").ok();
+    ui::ok(format!("pull request opened for {}", s.id));
+    Ok(())
+}
+
+pub fn pr_title(prompt: &str, name: &str) -> String {
+    let first = prompt
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or(name);
+    let t: String = first.trim().chars().take(72).collect();
+    if t.is_empty() {
+        name.to_string()
+    } else {
+        t
+    }
+}
+
+fn pr_body(s: &Session) -> String {
+    let commits = git::try_out(
+        &s.repo_root,
+        &[
+            "log",
+            "--format=- %s",
+            &format!("{}..{}", s.base_commit, s.branch),
+        ],
+    )
+    .unwrap_or_default();
+    let stat = git::try_out(
+        &s.repo_root,
+        &[
+            "diff",
+            "--shortstat",
+            &format!("{}..{}", s.base_commit, s.branch),
+        ],
+    )
+    .unwrap_or_default();
+    format!(
+        "{}\n\n---\n**Commits**\n{commits}\n\n{stat}\n\nAgent: `{}` · session `{}`",
+        s.prompt.trim(),
+        crate::commands::sessions::agent_label(&s.agent),
+        s.id
+    )
+}
+
+fn merge_session(env: &Env, s: &Session, squash: bool, opts: &FinishOpts) -> Result<()> {
+    let cfg = env.cfg_for(s);
+    let repo = &s.repo_root;
+
+    if !git::branch_exists(repo, &s.branch) {
+        bail!(
+            "branch '{}' no longer exists; nothing to merge (try `gmux doctor`)",
+            s.branch
+        );
+    }
+
+    // 1. Commit stray work so it is part of the merge instead of being lost.
+    commit_stray_work(env, s, &cfg, opts)?;
+
+    // 1a. Merge-queue style: land on top of whatever the base branch is now.
+    if opts.rebase {
+        rebase_onto_base(s)?;
+    }
+
+    // 1b. The verify gate: nothing merges unless the checks pass.
+    verify_gate(env, s, &cfg, opts)?;
 
     let ahead = git::commits_between(repo, &s.base_commit, &s.branch)?;
     if ahead == 0 {
@@ -932,26 +1142,7 @@ fn merge_session(env: &Env, s: &Session, squash: bool, opts: &FinishOpts) -> Res
     }
 
     // 2. Find where the base branch is checked out; refuse to guess.
-    let target = git::worktree_for_branch(repo, &s.base_branch)?.ok_or_else(|| {
-        anyhow!(
-            "base branch '{}' is not checked out in any worktree, so there is nowhere to merge.\n\
-             Check it out in your repository, or merge manually: git merge {}",
-            s.base_branch,
-            s.branch
-        )
-    })?;
-    if let Some(op) = git::operation_in_progress(&target) {
-        bail!(
-            "{} has a {op:?} in progress; finish or abort it first",
-            target.display()
-        );
-    }
-    if git::has_tracked_changes(&target)? {
-        bail!(
-            "{} has uncommitted changes to tracked files; commit or stash them before merging",
-            target.display()
-        );
-    }
+    let target = merge_target(s)?;
 
     // 3. Merge. Success is decided by exit code and the unmerged-file list,
     //    never by matching message text.

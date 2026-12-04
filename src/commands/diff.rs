@@ -6,6 +6,24 @@ use crate::store::Store;
 use anyhow::{anyhow, bail, Result};
 use std::path::PathBuf;
 
+/// Use `delta` as the pager when it is installed and the user has not chosen one.
+fn prefer_delta(dir: &std::path::Path) -> bool {
+    use std::io::IsTerminal;
+    std::io::stdout().is_terminal()
+        && std::env::var_os("GIT_PAGER").is_none()
+        && crate::util::which("delta").is_some()
+        && git::try_out(dir, &["config", "core.pager"]).is_none_or_empty()
+}
+
+trait NoneOrEmpty {
+    fn is_none_or_empty(&self) -> bool;
+}
+impl NoneOrEmpty for Option<String> {
+    fn is_none_or_empty(&self) -> bool {
+        self.as_deref().map(str::is_empty).unwrap_or(true)
+    }
+}
+
 pub fn run(
     session: Option<&str>,
     stat: bool,
@@ -37,6 +55,8 @@ pub fn run(
     let mut args: Vec<&str> = Vec::new();
     if no_pager {
         args.push("--no-pager");
+    } else if prefer_delta(&dir) {
+        args.extend(["-c", "core.pager=delta"]);
     }
     args.push("diff");
     if stat {

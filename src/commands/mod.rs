@@ -3,6 +3,7 @@
 pub mod diff;
 pub mod doctor;
 pub mod gitcmd;
+pub mod land;
 pub mod launch;
 pub mod misc;
 pub mod orch;
@@ -111,6 +112,14 @@ pub fn run(cli: Cli) -> Result<()> {
             yes,
             no_verify,
         }) => orch::pick(&name, id.as_deref(), best, yes, no_verify),
+        Some(Command::Review {
+            session,
+            list,
+            reject,
+            hunks,
+        }) => land::review(&session, list, reject, hunks),
+        Some(Command::Issue { number, launch }) => land::issue(number, launch.into_launch()),
+        Some(Command::ReviewPr { number, launch }) => land::review_pr(number, launch.into_launch()),
         Some(Command::Prompts) => misc::prompts(),
         Some(Command::Agents) => misc::agents(),
         Some(Command::Watch { once }) => sessions::watch(once),

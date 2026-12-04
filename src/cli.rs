@@ -84,6 +84,46 @@ pub struct LaunchArgs {
     pub max_cost: Option<f64>,
 }
 
+/// The launch options that make sense when the prompt comes from elsewhere.
+#[derive(Args, Debug, Clone, Default)]
+pub struct AgentArgs {
+    #[arg(short = 'A', long)]
+    pub agent: Vec<String>,
+    #[arg(short = 'a', long)]
+    pub agents: Option<usize>,
+    #[arg(short = 'p', long)]
+    pub panes: bool,
+    #[arg(short = 'w', long)]
+    pub wait: bool,
+    #[arg(long)]
+    pub auto_merge: bool,
+    #[arg(long, value_name = "DURATION")]
+    pub timeout: Option<String>,
+    #[arg(long, value_name = "USD")]
+    pub max_cost: Option<f64>,
+    #[arg(long, value_name = "N")]
+    pub max_parallel: Option<usize>,
+    #[arg(long)]
+    pub no_provision: bool,
+}
+
+impl AgentArgs {
+    pub fn into_launch(self) -> LaunchArgs {
+        LaunchArgs {
+            agent: self.agent,
+            agents: self.agents,
+            panes: self.panes,
+            wait: self.wait,
+            auto_merge: self.auto_merge,
+            timeout: self.timeout,
+            max_cost: self.max_cost,
+            max_parallel: self.max_parallel,
+            no_provision: self.no_provision,
+            ..LaunchArgs::default()
+        }
+    }
+}
+
 #[derive(Subcommand, Debug)]
 pub enum Command {
     /// Launch agents (same as `gmux <session> <prompt>`)
@@ -292,6 +332,31 @@ pub enum Command {
         #[arg(long)]
         no_verify: bool,
     },
+    /// Walk through a session's changed files and reject what you don't want
+    Review {
+        session: String,
+        /// Only list the changed files
+        #[arg(long)]
+        list: bool,
+        /// Revert these files without asking (repeatable)
+        #[arg(long, value_name = "PATH")]
+        reject: Vec<String>,
+        /// Hunk-level review with git's own prompts
+        #[arg(long)]
+        hunks: bool,
+    },
+    /// Start an agent on a GitHub issue (needs `gh`)
+    Issue {
+        number: u64,
+        #[command(flatten)]
+        launch: AgentArgs,
+    },
+    /// Start a review agent on a GitHub pull request (needs `gh`)
+    ReviewPr {
+        number: u64,
+        #[command(flatten)]
+        launch: AgentArgs,
+    },
     /// List prompt templates
     Prompts,
     /// List agent presets and whether they are installed
@@ -336,6 +401,19 @@ pub struct FinishArgs {
     /// Answer yes to confirmations
     #[arg(short = 'y', long)]
     pub yes: bool,
+    /// Rebase each session onto the current base branch before merging
+    /// (lands many sessions one after another without conflicts between them)
+    #[arg(long)]
+    pub rebase: bool,
+    /// Take only these paths from the session (it is kept afterwards)
+    #[arg(long, num_args = 1.., value_name = "PATH")]
+    pub paths: Vec<String>,
+    /// Push the branch and open a pull request instead of merging
+    #[arg(long, conflicts_with_all = ["merge", "squash", "discard", "keep"])]
+    pub pr: bool,
+    /// With --pr: open it as a draft
+    #[arg(long)]
+    pub draft: bool,
     /// Fail instead of auto-committing uncommitted work
     #[arg(long)]
     pub no_commit: bool,

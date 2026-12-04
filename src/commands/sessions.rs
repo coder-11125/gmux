@@ -349,7 +349,9 @@ pub fn finish(a: FinishArgs) -> Result<()> {
         ui::tag("finish", "no sessions to finish");
         return Ok(());
     }
-    let action = if a.merge {
+    let action = if a.pr {
+        Action::Pr
+    } else if a.merge || (!a.paths.is_empty() && !a.squash) {
         Action::Merge
     } else if a.squash {
         Action::Squash
@@ -366,6 +368,9 @@ pub fn finish(a: FinishArgs) -> Result<()> {
         yes: a.yes,
         commit: !a.no_commit,
         verify: !a.no_verify,
+        rebase: a.rebase,
+        paths: a.paths.clone(),
+        draft: a.draft,
         no_ff: a.no_ff,
         message: a.message.clone(),
     };

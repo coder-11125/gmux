@@ -154,6 +154,14 @@ impl Fx {
             .env("HOME", &self.home)
             .env("GMUX_TMUX_SOCKET", &self.socket)
             .env("NO_COLOR", "1")
+            .env(
+                "PATH",
+                format!(
+                    "{}:{}",
+                    self.root.join("bin").display(),
+                    std::env::var("PATH").unwrap_or_default()
+                ),
+            )
             .env("GMUX_NO_NOTIFY", "1")
             .env("GMUX_NO_SUPERVISE", "1")
             .env("SHELL", "/bin/sh")
@@ -1503,5 +1511,158 @@ needs = ["alpha"]
     assert_eq!(
         std::fs::read_to_string(fx.repo.join("copied.txt")).unwrap(),
         "ALPHA"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Review and landing
+// ---------------------------------------------------------------------------
+
+impl Fx {
+    /// A fake `gh` that logs its arguments and answers the calls gmux makes.
+    fn fake_gh(&self) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = self.root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let log = self.root.join("gh.log");
+        let body = format!(
+            "#!/bin/sh\necho \"$@\" >> '{}'\ncase \"$1 $2\" in\n\
+             'issue view') echo '{{\"number\":12,\"title\":\"Crash on start\",\"body\":\"It crashes.\"}}';;\n\
+             'pr view') echo '{{\"number\":5,\"title\":\"Add thing\",\"body\":\"desc\",\"baseRefName\":\"main\"}}';;\n\
+             'pr create') echo https://example.test/pr/1;;\nesac\n",
+            log.display()
+        );
+        let p = bin.join("gh");
+        std::fs::write(&p, body).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // First execution of a fresh script can be slow on some macOS versions.
+        let _ = Command::new(&p).arg("warm").output();
+        let _ = std::fs::remove_file(&log);
+        log
+    }
+
+    fn add_remote(&self) -> PathBuf {
+        let remote = self.root.join("remote.git");
+        sh(&self.root, "git init -q --bare remote.git");
+        sh(
+            &self.repo,
+            &format!(
+                "git remote add origin {} && git push -q origin main",
+                remote.display()
+            ),
+        );
+        remote
+    }
+}
+
+#[test]
+fn review_lists_and_rejects_files() {
+    let fx = Fx::new();
+    fx.gmux_ok(&["rv", "x", "-A", &fx.agent("both.sh")]);
+    let s = fx.wait_status("rv-", "done");
+    let id = id_of(&s);
+    let list = fx.gmux_ok(&["review", &id, "--list"]);
+    assert!(
+        list.contains("committed.txt") && list.contains("file.txt"),
+        "{list}"
+    );
+
+    fx.gmux_ok(&[
+        "review",
+        &id,
+        "--reject",
+        "committed.txt",
+        "--reject",
+        "file.txt",
+    ]);
+    let wt = PathBuf::from(s["worktree"].as_str().unwrap());
+    assert!(!wt.join("committed.txt").exists(), "added file removed");
+    assert_eq!(
+        std::fs::read_to_string(wt.join("file.txt")).unwrap(),
+        "base\n"
+    );
+    assert!(fx
+        .gmux_ok(&["review", &id, "--list"])
+        .contains("no changes"));
+    let o = fx.gmux(&["review", &id, "--reject", "nope.txt"]);
+    assert!(!o.status.success());
+}
+
+#[test]
+fn finish_paths_takes_only_the_named_files_and_keeps_the_session() {
+    let fx = Fx::new();
+    fx.gmux_ok(&["pt", "x", "-A", &fx.agent("both.sh")]);
+    let s = fx.wait_status("pt-", "done");
+    fx.gmux_ok(&["finish", &id_of(&s), "--paths", "committed.txt"]);
+    assert!(fx.repo.join("committed.txt").exists());
+    assert_eq!(
+        std::fs::read_to_string(fx.repo.join("file.txt")).unwrap(),
+        "base\n"
+    );
+    assert_eq!(fx.sessions().len(), 1, "session kept for further review");
+}
+
+#[test]
+fn rebase_lands_on_top_of_moved_base_without_merge_commits() {
+    let fx = Fx::new();
+    fx.gmux_ok(&["rb", "RB", "-A", &fx.agent("ok.sh")]);
+    let s = fx.wait_status("rb-", "done");
+    sh(
+        &fx.repo,
+        "echo moved > moved.txt && git add -A && git commit -qm 'base moved'",
+    );
+    fx.gmux_ok(&["finish", &id_of(&s), "--merge", "--rebase"]);
+    assert!(fx.repo.join("moved.txt").exists() && fx.repo.join("agent-output.txt").exists());
+    let merges = fx.git(&fx.repo, &["rev-list", "--merges", "--count", "HEAD"]);
+    assert_eq!(merges, "0", "rebase + fast-forward leaves linear history");
+}
+
+#[test]
+fn finish_pr_pushes_and_opens_a_pull_request() {
+    let fx = Fx::new();
+    let log = fx.fake_gh();
+    let remote = fx.add_remote();
+    fx.gmux_ok(&[
+        "feat",
+        "Add the feature\n\nDetails here",
+        "-A",
+        &fx.agent("ok.sh"),
+    ]);
+    let s = fx.wait_status("feat-", "done");
+    let o = fx.gmux(&["finish", &id_of(&s), "--pr", "--draft"]);
+    assert!(o.status.success(), "{}{}", out(&o), err(&o));
+    let gh = std::fs::read_to_string(&log).unwrap();
+    assert!(gh.contains("pr create"), "{gh}");
+    assert!(gh.contains(&format!("--head gmux-{}", id_of(&s))), "{gh}");
+    assert!(gh.contains("--title Add the feature"), "{gh}");
+    assert!(gh.contains("--draft") && gh.contains("--base main"), "{gh}");
+    let refs = fx.git(&remote, &["branch", "--list"]);
+    assert!(refs.contains(&format!("gmux-{}", id_of(&s))), "{refs}");
+    assert_eq!(fx.sessions().len(), 1, "session stays until the PR lands");
+}
+
+#[test]
+fn issue_and_review_pr_build_prompts_from_github() {
+    let fx = Fx::new();
+    fx.fake_gh();
+    fx.add_remote();
+    fx.gmux_ok(&["issue", "12", "-A", &fx.agent("ok.sh")]);
+    let s = fx.wait_status("issue-12-", "done");
+    let out_text = agent_output(&s);
+    assert!(
+        out_text.starts_with("Resolve GitHub issue #12: Crash on start"),
+        "{out_text}"
+    );
+
+    // A pull request head that exists only on the remote.
+    sh(&fx.repo, "git checkout -q -b pr-src && echo pr > pr.txt && git add -A && git commit -qm pr && git push -q origin HEAD:refs/pull/5/head && git checkout -q main");
+    fx.gmux_ok(&["review-pr", "5", "-A", &fx.agent("ok.sh")]);
+    let s = fx.wait_status("pr-5-", "done");
+    assert!(agent_output(&s).starts_with("Review pull request #5: Add thing"));
+    assert!(
+        PathBuf::from(s["worktree"].as_str().unwrap())
+            .join("pr.txt")
+            .exists(),
+        "the PR's code is checked out in the worktree"
     );
 }
