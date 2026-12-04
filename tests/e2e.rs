@@ -18,6 +18,7 @@ const SCRIPTS: &[(&str, &str)] = &[
     ("conflict.sh", "#!/bin/sh\necho agent-version > file.txt\ngit add -A && git commit -qm 'agent edit'\n"),
     ("two.sh", "#!/bin/sh\necho 1 > a.txt; git add -A; git commit -qm one\necho 2 > b.txt; git add -A; git commit -qm two\n"),
     ("both.sh", "#!/bin/sh\necho c > committed.txt; git add -A; git commit -qm c\necho u >> file.txt\n"),
+    ("needscopy.sh", "#!/bin/sh\ncp agent-output.txt copied.txt\ngit add -A && git commit -qm copied\n"),
     ("fixer.sh", "#!/bin/sh\nprintf GOOD > agent-output.txt\ngit add -A && git commit -qm fixed\n"),
     ("ask.sh", "#!/bin/sh\necho 'Do you want to proceed? (y/n)'\nsleep 300\n"),
     ("costly.sh", "#!/bin/sh\necho 'Total cost: $9.99'\nsleep 300\n"),
@@ -1314,4 +1315,193 @@ fn verify_fix_loop_hands_failures_to_the_agent() {
     let s = fx.wait_status("loop-", "done");
     assert_eq!(agent_output(&s), "GOOD");
     assert_eq!(s["verified"], true);
+}
+
+// ---------------------------------------------------------------------------
+// Orchestration: queue, needs, pipelines, races, overlap, batch
+// ---------------------------------------------------------------------------
+
+#[test]
+fn max_parallel_queues_and_starts_next_when_a_slot_frees() {
+    let fx = Fx::new();
+    fx.gmux_ok(&[
+        "q",
+        "x",
+        "-A",
+        &fx.agent("sleep.sh"),
+        "-a",
+        "2",
+        "--max-parallel",
+        "1",
+    ]);
+    let all = fx.sessions();
+    assert_eq!(all.len(), 2);
+    let running: Vec<_> = all.iter().filter(|s| s["status"] == "running").collect();
+    let queued: Vec<_> = all.iter().filter(|s| s["status"] == "queued").collect();
+    assert_eq!((running.len(), queued.len()), (1, 1), "{all:?}");
+    let queued_id = id_of(queued[0]);
+    assert!(
+        queued[0]["window_id"] == "",
+        "queued sessions have no window yet"
+    );
+
+    // Discarding the running one frees the slot; the queue advances.
+    fx.gmux_ok(&["kill", &id_of(running[0]), "--yes"]);
+    let s = fx.wait_status(&queued_id, "running");
+    assert!(s["window_id"] != "", "now has a tmux window");
+}
+
+#[test]
+fn needs_defers_start_and_brings_the_dependency_work_along() {
+    let fx = Fx::new();
+    fx.gmux_ok(&["first", "A", "-A", &fx.agent("sleep.sh")]);
+    fx.gmux_ok(&[
+        "second",
+        "x",
+        "-A",
+        &fx.agent("needscopy.sh"),
+        "--needs",
+        "first",
+    ]);
+    let second = fx.wait_status("second-", "queued");
+    assert_eq!(second["needs"].as_array().unwrap().len(), 1);
+    std::thread::sleep(Duration::from_secs(2));
+    fx.wait_status("second-", "queued"); // still waiting: first is running
+
+    // Let `first` finish by resuming it with a script that commits a file.
+    let first = fx
+        .sessions()
+        .into_iter()
+        .find(|s| id_of(s).starts_with("first-"))
+        .unwrap();
+    fx.gmux_ok(&["kill", &id_of(&first), "--yes"]);
+    // The dependency vanished without being merged: dependents must fail, not hang.
+    let s = fx.wait_status("second-", "failed");
+    assert_eq!(s["reason"], "dependency-failed");
+}
+
+#[test]
+fn needs_merges_the_finished_dependency_into_the_dependent() {
+    let fx = Fx::new();
+    fx.gmux_ok(&["first", "A", "-A", &fx.agent("ok.sh")]);
+    fx.wait_status("first-", "done");
+    fx.gmux_ok(&[
+        "second",
+        "x",
+        "-A",
+        &fx.agent("needscopy.sh"),
+        "--needs",
+        "first",
+    ]);
+    let s = fx.wait_status("second-", "done");
+    let wt = PathBuf::from(s["worktree"].as_str().unwrap());
+    assert_eq!(std::fs::read_to_string(wt.join("copied.txt")).unwrap(), "A");
+}
+
+#[test]
+fn pipeline_runs_follow_up_stages_in_the_same_worktree() {
+    let fx = Fx::new();
+    let ok = fx.agent("ok.sh");
+    fx.gmux_ok(&[
+        "pipe",
+        "first task",
+        "-A",
+        &ok,
+        "--then",
+        &format!("{ok}::second stage"),
+    ]);
+    let s = fx.wait_status("pipe-", "done");
+    assert_eq!(s["stage"], 1);
+    let out = agent_output(&s);
+    assert!(out.starts_with("second stage"), "{out}");
+    assert!(out.contains("Original task:\nfirst task"), "{out}");
+}
+
+#[test]
+fn race_compare_and_pick() {
+    let fx = Fx::new();
+    fx.gmux_ok(&[
+        "race",
+        "WIN",
+        "-A",
+        &fx.agent("ok.sh"),
+        "-A",
+        &fx.agent("dirty.sh"),
+    ]);
+    let all = fx.sessions();
+    assert_eq!(all.len(), 2, "one session per -A");
+    for s in &all {
+        fx.wait_status(&id_of(s), "done");
+    }
+    let t = fx.gmux_ok(&["compare", "race"]);
+    assert!(t.contains("ok.sh") && t.contains("dirty.sh"), "{t}");
+
+    let winner = all
+        .iter()
+        .find(|s| s["agent"].as_str().unwrap().ends_with("ok.sh"))
+        .unwrap();
+    let o = fx.gmux(&["pick", "race", &id_of(winner)]);
+    assert!(
+        !o.status.success(),
+        "pick must confirm; no TTY and no --yes"
+    );
+    fx.gmux_ok(&["pick", "race", &id_of(winner), "--yes"]);
+    assert!(fx.sessions().is_empty(), "winner merged, loser discarded");
+    assert_eq!(
+        std::fs::read_to_string(fx.repo.join("agent-output.txt")).unwrap(),
+        "WIN"
+    );
+}
+
+#[test]
+fn overlap_reports_files_edited_by_several_sessions() {
+    let fx = Fx::new();
+    fx.gmux_ok(&["ov", "x", "-A", &fx.agent("conflict.sh"), "-a", "2"]);
+    for s in fx.sessions() {
+        fx.wait_status(&id_of(&s), "done");
+    }
+    let o = fx.gmux(&["overlap"]);
+    assert!(!o.status.success());
+    assert!(out(&o).contains("file.txt"), "{}", out(&o));
+}
+
+#[test]
+fn batch_file_runs_tasks_in_dependency_order() {
+    let fx = Fx::new();
+    let file = fx.root.join("tasks.toml");
+    std::fs::write(
+        &file,
+        format!(
+            r#"
+[[task]]
+name = "alpha"
+prompt = "ALPHA"
+agent = "{ok}"
+
+[[task]]
+name = "beta"
+prompt = "ignored"
+agent = "{copy}"
+needs = ["alpha"]
+"#,
+            ok = fx.agent("ok.sh"),
+            copy = fx.agent("needscopy.sh")
+        ),
+    )
+    .unwrap();
+    let o = fx
+        .cmd_in(&fx.repo)
+        .args(["batch", file.to_str().unwrap(), "--auto-merge"])
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}{}", out(&o), err(&o));
+    assert!(fx.sessions().is_empty(), "both merged and cleaned up");
+    assert_eq!(
+        std::fs::read_to_string(fx.repo.join("agent-output.txt")).unwrap(),
+        "ALPHA"
+    );
+    assert_eq!(
+        std::fs::read_to_string(fx.repo.join("copied.txt")).unwrap(),
+        "ALPHA"
+    );
 }

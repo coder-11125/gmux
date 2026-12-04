@@ -105,6 +105,9 @@ pub struct Session {
     /// Why the session ended abnormally ("timeout", "budget").
     #[serde(default)]
     pub reason: Option<String>,
+    /// Concurrency cap this session was launched under.
+    #[serde(default)]
+    pub max_parallel: Option<usize>,
     /// Group label shared by best-of-N launches.
     #[serde(default)]
     pub group: Option<String>,
@@ -145,6 +148,7 @@ impl Default for Session {
             port: None,
             sandbox: false,
             reason: None,
+            max_parallel: None,
             group: None,
         }
     }

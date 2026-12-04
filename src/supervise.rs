@@ -177,6 +177,7 @@ pub fn watch(env: &Env, once: bool) -> Result<()> {
                 let _ = tick(env, &s.id);
             }
         }
+        let _ = session::dispatch_queue(env);
         for s in env.store.sessions()? {
             let key = (s.status, s.waiting);
             if seen.get(&s.id) != Some(&key) {

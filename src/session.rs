@@ -55,7 +55,8 @@ impl Env {
 pub struct LaunchOpts {
     pub name: String,
     pub prompt: String,
-    pub agent: Option<String>,
+    /// Agents to run; with several, instances cycle through them (a "race").
+    pub agents: Vec<String>,
     pub count: usize,
     pub panes: bool,
     pub base: Option<String>,
@@ -64,6 +65,12 @@ pub struct LaunchOpts {
     pub timeout: Option<u64>,
     /// USD budget before the agent is stopped (overrides config).
     pub max_cost: Option<f64>,
+    /// Session ids that must finish first; this session starts queued.
+    pub needs: Vec<String>,
+    /// Follow-up pipeline stages: `agent` or `agent::prompt`.
+    pub then: Vec<String>,
+    /// Start queued when more than this many agents already run.
+    pub max_parallel: Option<usize>,
 }
 
 pub fn check_tmux() -> Result<()> {
@@ -104,8 +111,32 @@ pub fn launch(env: &Env, opts: &LaunchOpts) -> Result<Vec<Session>> {
     };
     let base_commit = git::rev_parse(&toplevel, &base_branch)?;
 
-    let agent = env.cfg.resolve_agent(opts.agent.as_deref())?;
-    warn_if_agent_missing(&agent);
+    let requested: Vec<Option<&str>> = if opts.agents.is_empty() {
+        vec![None]
+    } else {
+        opts.agents.iter().map(|a| Some(a.as_str())).collect()
+    };
+    let mut agent_cmds: Vec<String> = Vec::new();
+    for r in &requested {
+        let a = env.cfg.resolve_agent(*r)?;
+        warn_if_agent_missing(&a);
+        agent_cmds.push(a);
+    }
+    for spec in &opts.then {
+        let (a, _) = split_stage(spec);
+        env.cfg.resolve_agent(Some(a))?;
+    }
+    let limit = opts.max_parallel.or(env.cfg.max_parallel);
+    let mut slots = match limit {
+        Some(l) => l.saturating_sub(
+            env.store
+                .sessions()?
+                .iter()
+                .filter(|s| s.status == Status::Running)
+                .count(),
+        ),
+        None => usize::MAX,
+    };
 
     let tmux_session = match env.tmux.current_session() {
         Some(s) => s,
@@ -131,7 +162,7 @@ pub fn launch(env: &Env, opts: &LaunchOpts) -> Result<Vec<Session>> {
     // Phase 1: worktrees + provisioning + records. Ctrl-C here rolls back
     // cleanly because no agent has been started yet.
     let phase1: Result<()> = (|| {
-        for _ in 0..opts.count {
+        for idx in 0..opts.count {
             if INTERRUPTED.load(Ordering::SeqCst) {
                 bail!("interrupted");
             }
@@ -154,8 +185,17 @@ pub fn launch(env: &Env, opts: &LaunchOpts) -> Result<Vec<Session>> {
                 repo_root: repo_root.clone(),
                 worktree: worktree.clone(),
                 tmux_session: tmux_session.clone(),
-                agent: agent.clone(),
+                agent: agent_cmds[idx % agent_cmds.len()].clone(),
                 prompt: opts.prompt.clone(),
+                status: if opts.needs.is_empty() && slots > 0 {
+                    slots = slots.saturating_sub(1);
+                    Status::Running
+                } else {
+                    Status::Queued
+                },
+                needs: opts.needs.clone(),
+                max_parallel: limit,
+                then: opts.then.clone(),
                 created_at: now,
                 updated_at: now,
                 timeout_secs: timeout,
@@ -189,6 +229,15 @@ pub fn launch(env: &Env, opts: &LaunchOpts) -> Result<Vec<Session>> {
         hooks::fire(&env.cfg, "window-create", &ctx);
         hooks::fire(&env.cfg, "session-start", &ctx);
     }
+    // A dependency may have finished while this launch was still setting up.
+    dispatch_queue(env)?;
+    let ids: Vec<String> = sessions.iter().map(|s| s.id.clone()).collect();
+    let sessions = env
+        .store
+        .sessions()?
+        .into_iter()
+        .filter(|s| ids.contains(&s.id))
+        .collect();
     Ok(sessions)
 }
 
@@ -239,12 +288,20 @@ fn pane_argv(agent: &str) -> Vec<String> {
 fn start_agents(env: &Env, sessions: &mut [Session], opts: &LaunchOpts) -> Result<()> {
     let total = sessions.len();
     let mut first_pane: Option<(String, String)> = None; // (window_id, pane_id) of the shared window
+    let mut started = 0;
     for (i, slot) in sessions.iter_mut().enumerate() {
+        if slot.status == Status::Queued {
+            ui::tag(
+                "queue",
+                format!("{} waits for a free slot or its needs", slot.id),
+            );
+            continue;
+        }
         let (window_id, pane_id) = {
             let s = &*slot;
             let penv = pane_env(env, s, &env.cfg.with_context(&s.repo_root, &s.prompt))?;
             let argv = pane_argv(&s.agent);
-            if opts.panes && i > 0 {
+            if opts.panes && started > 0 {
                 let (w, anchor) = first_pane.clone().expect("first pane exists");
                 let p =
                     env.tmux
@@ -281,8 +338,9 @@ fn start_agents(env: &Env, sessions: &mut [Session], opts: &LaunchOpts) -> Resul
             r.started_at = Some(Utc::now());
         })?;
         supervise::spawn(env, &slot.id);
+        started += 1;
     }
-    if opts.panes && total > 1 {
+    if opts.panes && started > 1 {
         if let Some((w, _)) = &first_pane {
             let _ = env.tmux.select_layout(w, "tiled");
         }
@@ -319,16 +377,25 @@ pub fn resume(
     if env.tmux.pane_exists(&s.pane_id) {
         close_tmux(env, &s);
     }
+    let updated = open_agent_window(env, &s, &agent_cmd, prompt)?;
+    ui::tag("resume", format!("{} → {}", updated.id, updated.window_id));
+    Ok(updated)
+}
+
+/// Start `agent_cmd` in a fresh tmux window in the session's worktree and
+/// record the session as running again.
+fn open_agent_window(env: &Env, s: &Session, agent_cmd: &str, prompt: &str) -> Result<Session> {
+    let cfg = env.cfg_for(s);
     if !env.tmux.has_session(&s.tmux_session) {
         env.tmux.ensure_session(&s.tmux_session, &s.repo_root)?;
     }
-    let penv = pane_env(env, &s, &cfg.with_context(&s.repo_root, prompt))?;
+    let penv = pane_env(env, s, &cfg.with_context(&s.repo_root, prompt))?;
     let (w, p) = env.tmux.new_window(
         &s.tmux_session,
         &s.worktree,
         &s.name,
         &penv,
-        &pane_argv(&agent_cmd),
+        &pane_argv(agent_cmd),
     )?;
     if cfg.log_output {
         let _ = std::fs::create_dir_all(env.store.log_dir());
@@ -350,11 +417,171 @@ pub fn resume(
         r.last_hash = 0;
         r.cost_usd = None;
         r.verified = None;
-        r.agent = agent_cmd.clone();
+        r.agent = agent_cmd.to_string();
     })?;
     supervise::spawn(env, &updated.id);
-    ui::tag("resume", format!("{} → {w}", updated.id));
     Ok(updated)
+}
+
+/// Split a pipeline stage spec: `agent` or `agent::prompt`.
+pub fn split_stage(spec: &str) -> (&str, Option<&str>) {
+    match spec.split_once("::") {
+        Some((a, p)) => (a.trim(), Some(p.trim())),
+        None => (spec.trim(), None),
+    }
+}
+
+fn stage_prompt(s: &Session, custom: Option<&str>) -> String {
+    match custom {
+        Some(p) if !p.is_empty() => format!("{p}\n\nOriginal task:\n{}", s.prompt),
+        _ => format!(
+            "Review and finish the work done so far for this task:\n\n{}\n\n\
+             Run `git diff {}` to see what changed. Fix problems and gaps; keep changes focused.",
+            s.prompt, s.base_commit
+        ),
+    }
+}
+
+/// Move a pipeline session on to its next stage by respawning its pane with
+/// the next agent. Must be the last thing a caller inside that pane does: the
+/// respawn replaces the process that is running us.
+fn advance_stage(env: &Env, s: &Session) -> Result<()> {
+    let cfg = env.cfg_for(s);
+    let (agent_spec, custom) = split_stage(&s.then[s.stage - 1]);
+    let agent_cmd = cfg.resolve_agent(Some(agent_spec))?;
+    let prompt = stage_prompt(s, custom);
+    let penv = pane_env(env, s, &cfg.with_context(&s.repo_root, &prompt))?;
+    env.store.update(&s.id, |r| {
+        r.agent = agent_cmd.clone();
+        r.waiting = false;
+        r.last_hash = 0;
+    })?;
+    ui::tag(
+        "stage",
+        format!("{}: stage {} → {agent_cmd}", s.id, s.stage),
+    );
+    env.tmux
+        .respawn_pane(&s.pane_id, &s.worktree, &penv, &pane_argv(&agent_cmd))?;
+    if cfg.log_output {
+        let log = env.store.log_dir().join(format!("{}.log", s.id));
+        let _ = env.tmux.pipe_pane(
+            &s.pane_id,
+            &format!("cat >> {}", util::sh_quote(&log.display().to_string())),
+        );
+    }
+    Ok(())
+}
+
+/// Start queued sessions whose dependencies are satisfied while slots are free.
+/// A session whose dependency failed is marked failed instead.
+pub fn dispatch_queue(env: &Env) -> Result<()> {
+    let merged: Vec<String> = env
+        .store
+        .history()?
+        .iter()
+        .filter(|h| matches!(h["outcome"].as_str(), Some("merged" | "squashed" | "empty")))
+        .filter_map(|h| h["id"].as_str().map(str::to_string))
+        .collect();
+    let global = env.cfg.max_parallel.unwrap_or(usize::MAX);
+    loop {
+        let (start, dep_failed) = env.store.modify(|st| {
+            let snapshot = st.sessions.clone();
+            let mut running = snapshot
+                .iter()
+                .filter(|s| s.status == Status::Running)
+                .count();
+            let mut start: Option<Session> = None;
+            let mut failed: Vec<Session> = Vec::new();
+            for s in st
+                .sessions
+                .iter_mut()
+                .filter(|s| s.status == Status::Queued)
+            {
+                let mut waiting = false;
+                let mut broken = false;
+                for n in &s.needs {
+                    match snapshot.iter().find(|x| &x.id == n) {
+                        Some(d) if d.status == Status::Done => {}
+                        Some(d) if matches!(d.status, Status::Failed | Status::Lost) => {
+                            broken = true
+                        }
+                        Some(_) => waiting = true,
+                        None if merged.contains(n) => {}
+                        None => broken = true,
+                    }
+                }
+                if broken {
+                    s.status = Status::Failed;
+                    s.reason = Some("dependency-failed".into());
+                    s.finished_at = Some(Utc::now());
+                    s.updated_at = Utc::now();
+                    failed.push(s.clone());
+                } else if !waiting && start.is_none() && running < s.max_parallel.unwrap_or(global)
+                {
+                    s.status = Status::Running;
+                    s.started_at = Some(Utc::now());
+                    s.updated_at = Utc::now();
+                    running += 1;
+                    start = Some(s.clone());
+                }
+            }
+            Ok((start, failed))
+        })?;
+        for s in &dep_failed {
+            ui::warn(format!(
+                "{}: a session it needs did not finish; not starting",
+                s.id
+            ));
+            notify::notify(&env.cfg_for(s), "failed", s);
+        }
+        let Some(s) = start else {
+            if dep_failed.is_empty() {
+                return Ok(());
+            }
+            continue;
+        };
+        if let Err(e) = start_queued(env, &s) {
+            let _ = env.store.update(&s.id, |r| {
+                r.status = Status::Failed;
+                r.reason = Some("start-failed".into());
+                r.finished_at = Some(Utc::now());
+            });
+            ui::warn(format!("{}: could not start: {e:#}", s.id));
+        }
+    }
+}
+
+/// Bring a queued session's dependencies into its worktree, then start it.
+fn start_queued(env: &Env, s: &Session) -> Result<()> {
+    for n in &s.needs {
+        let Some(dep) = env.store.get(n)? else {
+            continue; // merged elsewhere; its work is already in the base branch
+        };
+        if !git::branch_exists(&s.repo_root, &dep.branch) {
+            continue;
+        }
+        if dep.worktree.is_dir() && git::is_dirty(&dep.worktree).unwrap_or(false) {
+            let _ = git::out(&dep.worktree, &["add", "-A"]);
+            let _ = git::out(
+                &dep.worktree,
+                &["commit", "-m", "gmux: checkpoint before dependent starts"],
+            );
+        }
+        let r = git::raw(&s.worktree, &["merge", "--no-edit", &dep.branch])?;
+        if !r.ok() {
+            let _ = git::raw(&s.worktree, &["merge", "--abort"]);
+            bail!("could not merge {} into {} (conflict)", dep.id, s.id);
+        }
+        ui::tag("needs", format!("{} ← {}", s.id, dep.id));
+    }
+    let cfg = env.cfg_for(s);
+    let sess = open_agent_window(env, s, &s.agent, &s.prompt)?;
+    let _ = cfg;
+    ui::tag(
+        "start",
+        format!("{} (was queued) → {}", sess.id, sess.window_id),
+    );
+    Ok(())
 }
 
 /// Undo a partial launch: windows, worktrees, branches, records.
@@ -366,42 +593,56 @@ pub fn rollback(env: &Env, sessions: &[Session]) {
 
 /// Called by the pane wrapper (`gmux _exit`) when an agent exits.
 pub fn record_exit(env: &Env, id: &str, code: i32) -> Result<()> {
-    let updated = env.store.modify(|st| {
-        Ok(st.sessions.iter_mut().find(|s| s.id == id).map(|s| {
-            // A session already marked finished/lost keeps its first outcome.
-            if s.status == Status::Running || s.status == Status::Lost {
-                s.status = if code == 0 {
-                    Status::Done
-                } else {
-                    Status::Failed
-                };
-                s.exit_code = Some(code);
-                s.finished_at = Some(Utc::now());
-                s.updated_at = Utc::now();
+    let (updated, advance) = env.store.modify(|st| {
+        Ok(match st.sessions.iter_mut().find(|s| s.id == id) {
+            None => (None, false),
+            Some(s) => {
+                let mut advance = false;
+                // A session already marked finished/lost keeps its first outcome.
+                if s.status == Status::Running || s.status == Status::Lost {
+                    if code == 0 && s.status == Status::Running && s.stage < s.then.len() {
+                        s.stage += 1;
+                        advance = true;
+                    } else {
+                        s.status = if code == 0 {
+                            Status::Done
+                        } else {
+                            Status::Failed
+                        };
+                        s.exit_code = Some(code);
+                        s.finished_at = Some(Utc::now());
+                    }
+                    s.updated_at = Utc::now();
+                }
+                (Some(s.clone()), advance)
             }
-            s.clone()
-        }))
+        })
     })?;
-    if let Some(s) = updated {
-        let cfg = env.cfg_for(&s);
-        let mut ctx = HookCtx::for_session(&s);
-        ctx.extra.push(("EXIT_CODE".into(), code.to_string()));
-        hooks::fire(&cfg, "session-end", &ctx);
-        let event = match (&s.reason, s.status) {
-            (Some(r), _) => r.as_str(),
-            (None, Status::Done) => "done",
-            _ => "failed",
-        };
-        notify::notify(&cfg, event, &s);
+    let Some(s) = updated else {
+        return Ok(());
+    };
+    if advance {
+        // Last action: the respawn replaces the process running this code.
+        return advance_stage(env, &s);
     }
-    Ok(())
+    let cfg = env.cfg_for(&s);
+    let mut ctx = HookCtx::for_session(&s);
+    ctx.extra.push(("EXIT_CODE".into(), code.to_string()));
+    hooks::fire(&cfg, "session-end", &ctx);
+    let event = match (&s.reason, s.status) {
+        (Some(r), _) => r.as_str(),
+        (None, Status::Done) => "done",
+        _ => "failed",
+    };
+    notify::notify(&cfg, event, &s);
+    dispatch_queue(env)
 }
 
 /// Mark running sessions whose tmux pane no longer exists as `Lost`.
 /// Returns the ids that changed.
 pub fn refresh_liveness(env: &Env) -> Result<Vec<String>> {
     let live = env.tmux.all_pane_ids().unwrap_or_default();
-    env.store.modify(|st| {
+    let lost = env.store.modify(|st| {
         let mut changed = Vec::new();
         for s in st.sessions.iter_mut() {
             if s.status == Status::Running && !s.pane_id.is_empty() && !live.contains(&s.pane_id) {
@@ -412,7 +653,11 @@ pub fn refresh_liveness(env: &Env) -> Result<Vec<String>> {
             }
         }
         Ok(changed)
-    })
+    })?;
+    if !lost.is_empty() {
+        dispatch_queue(env)?;
+    }
+    Ok(lost)
 }
 
 /// Block until none of `ids` is running, printing each transition.
@@ -424,6 +669,7 @@ pub fn wait_for(env: &Env, ids: &[String]) -> Result<bool> {
             return Ok(false);
         }
         refresh_liveness(env)?;
+        dispatch_queue(env)?;
         let all = env.store.sessions()?;
         let mut pending = 0;
         for id in ids {
@@ -596,10 +842,12 @@ pub fn finish(env: &Env, s: &Session, opts: &FinishOpts) -> Result<Outcome> {
             env.store.append_history(&s, "discarded").ok();
             teardown(env, &s)?;
             ui::ok(format!("discarded {}", s.id));
+            dispatch_queue(env)?;
             Ok(Outcome::Discarded)
         }
         Action::Merge | Action::Squash => {
             merge_session(env, &s, action == Action::Squash, opts)?;
+            dispatch_queue(env)?;
             Ok(Outcome::Merged)
         }
     }

@@ -236,6 +236,25 @@ impl Tmux {
         Ok(run_ok(&mut c)?.trim().to_string())
     }
 
+    /// Replace whatever runs in a pane with `argv` (same pane id, same window).
+    pub fn respawn_pane(
+        &self,
+        pane_id: &str,
+        dir: &std::path::Path,
+        env: &[(String, String)],
+        argv: &[String],
+    ) -> Result<()> {
+        let mut c = self.cmd();
+        c.args(["respawn-pane", "-k", "-t", pane_id, "-c"]).arg(dir);
+        for (k, v) in env {
+            c.arg("-e").arg(format!("{k}={v}"));
+        }
+        if !argv.is_empty() {
+            c.arg("--").args(argv);
+        }
+        run_ok(&mut c).map(|_| ())
+    }
+
     pub fn pane_exists(&self, pane_id: &str) -> bool {
         self.all_pane_ids()
             .map(|v| v.iter().any(|p| p == pane_id))

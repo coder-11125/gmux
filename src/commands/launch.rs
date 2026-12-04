@@ -27,6 +27,19 @@ pub fn read_prompt(prompt: Option<String>, file: Option<std::path::PathBuf>) -> 
     }
 }
 
+/// Turn `--needs` names/ids into concrete session ids (all instances of a name).
+pub fn resolve_needs(env: &Env, needs: &[String]) -> Result<Vec<String>> {
+    let mut ids: Vec<String> = Vec::new();
+    for n in needs {
+        for s in env.store.resolve_group(n)? {
+            if !ids.contains(&s.id) {
+                ids.push(s.id);
+            }
+        }
+    }
+    Ok(ids)
+}
+
 pub fn run(a: LaunchArgs) -> Result<()> {
     let name = a
         .session
@@ -56,8 +69,8 @@ pub fn run(a: LaunchArgs) -> Result<()> {
     let opts = LaunchOpts {
         name: name.clone(),
         prompt,
-        agent: a.agent.clone(),
-        count: a.agents,
+        agents: a.agent.clone(),
+        count: a.agents.unwrap_or_else(|| a.agent.len().max(1)),
         panes: a.panes,
         base: a.base.clone(),
         no_provision: a.no_provision,
@@ -67,6 +80,9 @@ pub fn run(a: LaunchArgs) -> Result<()> {
             .map(crate::util::parse_duration)
             .transpose()?,
         max_cost: a.max_cost,
+        needs: resolve_needs(&env, &a.needs)?,
+        then: a.then.clone(),
+        max_parallel: a.max_parallel,
     };
     let sessions = session::launch(&env, &opts)?;
     ui::ok(format!(
@@ -92,15 +108,20 @@ pub fn run(a: LaunchArgs) -> Result<()> {
         return Ok(());
     }
 
+    finish_after_wait(&env, &ids, a.auto_merge)
+}
+
+/// After agents have exited: auto-merge the clean ones, or ask/keep.
+pub fn finish_after_wait(env: &Env, ids: &[String], auto_merge: bool) -> Result<()> {
     let mut failures = 0;
-    for id in &ids {
+    for id in ids {
         if INTERRUPTED.load(Ordering::SeqCst) {
             break;
         }
         let Some(s) = env.store.get(id)? else {
             continue;
         };
-        let action = if a.auto_merge {
+        let action = if auto_merge {
             if s.status == Status::Done {
                 Action::Merge
             } else {
@@ -119,7 +140,7 @@ pub fn run(a: LaunchArgs) -> Result<()> {
             action,
             ..FinishOpts::default()
         };
-        if let Err(e) = session::finish(&env, &s, &fo) {
+        if let Err(e) = session::finish(env, &s, &fo) {
             ui::error(format!("{e:#}"));
             failures += 1;
         }

@@ -38,12 +38,13 @@ pub struct LaunchArgs {
     /// Read the prompt from a file instead
     #[arg(short = 'f', long, value_name = "FILE", conflicts_with = "prompt")]
     pub prompt_file: Option<PathBuf>,
-    /// Agent command or preset name (overrides .gmuxrc)
+    /// Agent command or preset name (overrides .gmuxrc). Repeat to race
+    /// several agents on the same task: -A claude -A codex
     #[arg(short = 'A', long)]
-    pub agent: Option<String>,
-    /// Number of agent instances
-    #[arg(short = 'a', long, default_value_t = 1)]
-    pub agents: usize,
+    pub agent: Vec<String>,
+    /// Number of agent instances (default: one per -A, or 1)
+    #[arg(short = 'a', long)]
+    pub agents: Option<usize>,
     /// Put all agents in one window as split panes
     #[arg(short = 'p', long)]
     pub panes: bool,
@@ -65,6 +66,16 @@ pub struct LaunchArgs {
     /// Template variable, repeatable: --var issue=123
     #[arg(long = "var", value_name = "KEY=VALUE")]
     pub vars: Vec<String>,
+    /// Run these agents in order in the same worktree after the first succeeds
+    /// (`agent` or `agent::prompt`), e.g. --then 'claude::review the diff'
+    #[arg(long = "then", value_name = "AGENT[::PROMPT]")]
+    pub then: Vec<String>,
+    /// Start at most this many agents at once; queue the rest
+    #[arg(long, value_name = "N")]
+    pub max_parallel: Option<usize>,
+    /// Do not start until these sessions are done (their work is merged in)
+    #[arg(long = "needs", value_name = "SESSION")]
+    pub needs: Vec<String>,
     /// Stop agents that run longer than this (e.g. 30m, 2h)
     #[arg(long, value_name = "DURATION")]
     pub timeout: Option<String>,
@@ -242,6 +253,44 @@ pub enum Command {
         /// Give up waiting for the agent to go idle after this long
         #[arg(long, default_value = "5m")]
         wait: String,
+    },
+    /// Launch many tasks from a TOML file ([[task]] entries with needs/then)
+    Batch {
+        file: PathBuf,
+        /// Block until every task finishes
+        #[arg(short = 'w', long)]
+        wait: bool,
+        /// Merge each successful task automatically (implies --wait)
+        #[arg(long)]
+        auto_merge: bool,
+        /// Start at most this many agents at once
+        #[arg(long, value_name = "N")]
+        max_parallel: Option<usize>,
+    },
+    /// Show files that more than one session is editing
+    Overlap {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Compare the sessions of a race (same name): status, size, verify, cost
+    Compare {
+        name: String,
+        /// Run the verify commands for each finished session
+        #[arg(long)]
+        verify: bool,
+    },
+    /// Keep one session of a race: merge it, discard the others
+    Pick {
+        name: String,
+        /// Session id to keep
+        id: Option<String>,
+        /// Keep the smallest session that passes verify
+        #[arg(long, conflicts_with = "id")]
+        best: bool,
+        #[arg(short = 'y', long)]
+        yes: bool,
+        #[arg(long)]
+        no_verify: bool,
     },
     /// List prompt templates
     Prompts,
@@ -584,7 +633,7 @@ mod tests {
         assert!(c.command.is_none());
         assert_eq!(c.launch.session.as_deref(), Some("fix"));
         assert_eq!(c.launch.prompt.as_deref(), Some("do it"));
-        assert_eq!(c.launch.agents, 3);
+        assert_eq!(c.launch.agents, Some(3));
         assert!(c.launch.panes);
     }
 

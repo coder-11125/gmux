@@ -5,6 +5,7 @@ pub mod doctor;
 pub mod gitcmd;
 pub mod launch;
 pub mod misc;
+pub mod orch;
 pub mod pane;
 pub mod sessions;
 pub mod tmuxconf;
@@ -95,6 +96,21 @@ pub fn run(cli: Cli) -> Result<()> {
             text,
             wait,
         }) => sessions::ask(&session, &text, &wait),
+        Some(Command::Batch {
+            file,
+            wait,
+            auto_merge,
+            max_parallel,
+        }) => orch::batch(file, wait, auto_merge, max_parallel),
+        Some(Command::Overlap { json }) => orch::overlap(json),
+        Some(Command::Compare { name, verify }) => orch::compare(&name, verify),
+        Some(Command::Pick {
+            name,
+            id,
+            best,
+            yes,
+            no_verify,
+        }) => orch::pick(&name, id.as_deref(), best, yes, no_verify),
         Some(Command::Prompts) => misc::prompts(),
         Some(Command::Agents) => misc::agents(),
         Some(Command::Watch { once }) => sessions::watch(once),
