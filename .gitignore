@@ -38,3 +38,5 @@ __pycache__/
 # AI-Coding configs
 .omc/
 .claude/
+# rust
+/target

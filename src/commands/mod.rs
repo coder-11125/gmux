@@ -1,0 +1,89 @@
+//! Command handlers. `run` is the single dispatch point from the parsed CLI.
+
+pub mod diff;
+pub mod doctor;
+pub mod gitcmd;
+pub mod launch;
+pub mod misc;
+pub mod pane;
+pub mod sessions;
+pub mod tmuxconf;
+pub mod update;
+pub mod window;
+
+use crate::cli::{Cli, Command};
+use anyhow::Result;
+use clap::CommandFactory;
+
+pub fn run(cli: Cli) -> Result<()> {
+    match cli.command {
+        None => {
+            if cli.launch.session.is_none() {
+                Cli::command().print_help()?;
+                println!();
+                return Ok(());
+            }
+            launch::run(cli.launch)
+        }
+        Some(Command::Run(a)) => launch::run(a),
+        Some(Command::List {
+            json,
+            verbose,
+            watch,
+        }) => sessions::list(json, verbose, watch),
+        Some(Command::Status { session }) => sessions::status(&session),
+        Some(Command::Attach { session, read_only }) => sessions::attach(&session, read_only),
+        Some(Command::Detach { session, all }) => sessions::detach(session.as_deref(), all),
+        Some(Command::Kill {
+            session,
+            window,
+            pane,
+            yes,
+        }) => sessions::kill(session, window, pane, yes),
+        Some(Command::Rename { session, new_name }) => sessions::rename(&session, &new_name),
+        Some(Command::Finish(a)) => sessions::finish(a),
+        Some(Command::Send {
+            session,
+            text,
+            no_enter,
+        }) => sessions::send(&session, &text, !no_enter),
+        Some(Command::Log {
+            session,
+            follow,
+            lines,
+        }) => sessions::log(&session, follow, lines),
+        Some(Command::Diff {
+            session,
+            stat,
+            name_only,
+            staged,
+            base,
+            path,
+            no_pager,
+        }) => diff::run(
+            session.as_deref(),
+            stat,
+            name_only,
+            staged,
+            base,
+            path,
+            no_pager,
+        ),
+        Some(Command::Git(a)) => gitcmd::run(a),
+        Some(Command::Window(c)) => window::run(c),
+        Some(Command::Pane(c)) => pane::run(c),
+        Some(Command::Doctor { json, fix, verbose }) => doctor::run(json, fix, verbose),
+        Some(Command::Stats { json }) => misc::stats(json),
+        Some(Command::Export { output }) => misc::export(output),
+        Some(Command::Config(c)) => misc::config(c),
+        Some(Command::TmuxConf { write, apply }) => tmuxconf::run(write, apply),
+        Some(Command::StatusLine { path }) => tmuxconf::status_line(path),
+        Some(Command::Completions { shell }) => misc::completions(shell),
+        Some(Command::Update {
+            check,
+            force,
+            version,
+        }) => update::run(check, force, version),
+        Some(Command::Exit { id, code }) => sessions::record_exit(&id, code),
+    }
+}

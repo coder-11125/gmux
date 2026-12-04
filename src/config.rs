@@ -1,0 +1,371 @@
+//! Layered configuration.
+//!
+//! Layers, lowest to highest precedence (later layers override earlier ones;
+//! objects merge key-by-key, arrays and scalars are replaced):
+//!
+//! 1. `~/.gmuxrc`
+//! 2. `~/.gmux/config.json`
+//! 3. `<repo>/.gmuxrc`
+//! 4. `<repo>/.gmux/config.json`
+//! 5. `<cwd>/.gmuxrc`
+//!
+//! A malformed layer is a hard error naming the file; it is never silently
+//! ignored.
+
+use crate::util::{expand_tilde, home_dir};
+use anyhow::{anyhow, bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+/// Directory holding gmux state (`GMUX_HOME` overrides `~/.gmux`).
+pub fn gmux_home() -> PathBuf {
+    match std::env::var_os("GMUX_HOME") {
+        Some(p) if !p.is_empty() => PathBuf::from(p),
+        _ => home_dir().join(".gmux"),
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct StatusBar {
+    pub enabled: bool,
+    /// tmux `status-interval` in seconds.
+    pub interval: u32,
+    pub git: bool,
+}
+
+impl Default for StatusBar {
+    fn default() -> Self {
+        StatusBar {
+            enabled: true,
+            interval: 5,
+            git: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct KeyBinding {
+    pub key: String,
+    pub command: String,
+    #[serde(default)]
+    pub description: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct HookSpec {
+    pub event: String,
+    pub command: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Provision {
+    /// Files (globs relative to the repo root) copied into each new worktree.
+    pub copy: Vec<String>,
+    /// Shell commands run inside each new worktree after copying.
+    pub commands: Vec<String>,
+    /// Run `<repo>/.gmux/provision.sh <worktree>` if present.
+    pub script: bool,
+}
+
+impl Default for Provision {
+    fn default() -> Self {
+        Provision {
+            copy: vec![
+                ".env".into(),
+                ".env.*".into(),
+                ".envrc".into(),
+                ".tool-versions".into(),
+                ".nvmrc".into(),
+            ],
+            commands: Vec::new(),
+            script: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Config {
+    /// Agent used when `-A` is not given (`agent` in `.gmuxrc`).
+    #[serde(alias = "agent")]
+    pub default_agent: Option<String>,
+    /// Named agent presets: `{"claude": "claude --dangerously-skip-permissions"}`.
+    pub agents: BTreeMap<String, String>,
+    /// Where worktrees live. Default: `<repo parent>/worktrees/<repo name>`.
+    pub worktree_dir: Option<String>,
+    /// Commit message for auto-commits. `{name}` is the session name.
+    pub commit_message: String,
+    /// Record each agent pane's output under `~/.gmux/logs`.
+    pub log_output: bool,
+    /// tmux session gmux creates when launched outside tmux.
+    pub tmux_session: String,
+    pub mouse: bool,
+    #[serde(alias = "prefixKey")]
+    pub prefix: Option<String>,
+    pub status_bar: StatusBar,
+    #[serde(alias = "keyBindings")]
+    pub keys: Vec<KeyBinding>,
+    pub hooks: Vec<HookSpec>,
+    pub provision: Provision,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            default_agent: None,
+            agents: BTreeMap::new(),
+            worktree_dir: None,
+            commit_message: "gmux: {name} agent changes".into(),
+            log_output: true,
+            tmux_session: "gmux".into(),
+            mouse: true,
+            prefix: None,
+            status_bar: StatusBar::default(),
+            keys: Vec::new(),
+            hooks: Vec::new(),
+            provision: Provision::default(),
+        }
+    }
+}
+
+/// Deep-merge `over` into `base`: objects merge, everything else is replaced.
+pub fn merge_json(base: &mut Value, over: Value) {
+    match (base, over) {
+        (Value::Object(b), Value::Object(o)) => {
+            for (k, v) in o {
+                match b.get_mut(&k) {
+                    Some(existing) => merge_json(existing, v),
+                    None => {
+                        b.insert(k, v);
+                    }
+                }
+            }
+        }
+        (slot, v) => *slot = v,
+    }
+}
+
+fn read_layer(path: &Path) -> Result<Option<Value>> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("cannot read {}", path.display())),
+    };
+    if text.trim().is_empty() {
+        return Ok(None);
+    }
+    let v: Value = serde_json::from_str(&text)
+        .with_context(|| format!("invalid JSON in {}", path.display()))?;
+    if !v.is_object() {
+        bail!("{} must contain a JSON object", path.display());
+    }
+    Ok(Some(v))
+}
+
+impl Config {
+    /// Ordered list of files consulted for this working directory.
+    pub fn layer_paths(repo_root: Option<&Path>, cwd: &Path) -> Vec<PathBuf> {
+        let mut v = vec![home_dir().join(".gmuxrc"), gmux_home().join("config.json")];
+        if let Some(root) = repo_root {
+            v.push(root.join(".gmuxrc"));
+            v.push(root.join(".gmux").join("config.json"));
+        }
+        v.push(cwd.join(".gmuxrc"));
+        v
+    }
+
+    pub fn load(repo_root: Option<&Path>, cwd: &Path) -> Result<Config> {
+        let mut merged = Value::Object(Default::default());
+        for p in Self::layer_paths(repo_root, cwd) {
+            if let Some(layer) = read_layer(&p)? {
+                merge_json(&mut merged, layer);
+            }
+        }
+        serde_json::from_value(merged).context("invalid gmux configuration")
+    }
+
+    /// Turn `-A` input into a concrete agent command. A preset name expands to
+    /// its command; anything else is used verbatim.
+    pub fn resolve_agent(&self, requested: Option<&str>) -> Result<String> {
+        let chosen = requested
+            .map(str::to_string)
+            .or_else(|| self.default_agent.clone())
+            .ok_or_else(|| {
+                anyhow!("no agent configured: pass -A <agent> or set \"agent\" in .gmuxrc / ~/.gmux/config.json")
+            })?;
+        let chosen = chosen.trim();
+        if chosen.is_empty() {
+            bail!("agent command is empty");
+        }
+        Ok(self
+            .agents
+            .get(chosen)
+            .cloned()
+            .unwrap_or_else(|| chosen.to_string()))
+    }
+
+    pub fn worktree_base(&self, repo_root: &Path) -> PathBuf {
+        if let Some(d) = &self.worktree_dir {
+            let p = expand_tilde(d);
+            return if p.is_absolute() {
+                p
+            } else {
+                repo_root.join(p)
+            };
+        }
+        let name = repo_root
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "repo".into());
+        repo_root
+            .parent()
+            .unwrap_or(repo_root)
+            .join("worktrees")
+            .join(name)
+    }
+
+    pub fn commit_message_for(&self, name: &str) -> String {
+        self.commit_message.replace("{name}", name)
+    }
+}
+
+/// Build the shell snippet that runs `agent` with the prompt taken from
+/// `$GMUX_PROMPT`. The prompt is never interpolated into the script text, so it
+/// can contain any characters without being interpreted by the shell.
+pub fn agent_script(agent: &str) -> String {
+    const VAR: &str = "\"$GMUX_PROMPT\"";
+    if agent.contains("{prompt}") {
+        agent
+            .replace("'{prompt}'", VAR)
+            .replace("\"{prompt}\"", VAR)
+            .replace("{prompt}", VAR)
+    } else {
+        format!("{agent} {VAR}")
+    }
+}
+
+pub const SAMPLE_CONFIG: &str = r#"{
+  "default_agent": "claude",
+  "agents": {
+    "claude": "claude",
+    "codex": "codex",
+    "aider": "aider --message {prompt}"
+  },
+  "commit_message": "gmux: {name} agent changes",
+  "log_output": true,
+  "mouse": true,
+  "status_bar": { "enabled": true, "interval": 5, "git": true },
+  "keys": [
+    { "key": "g", "command": "display-popup -E -w 90% -h 90% 'gmux git status'", "description": "git status" },
+    { "key": "G", "command": "display-popup -E -w 90% -h 90% 'gmux list --watch'", "description": "session dashboard" }
+  ],
+  "hooks": [
+    { "event": "session-end", "command": "echo \"$SESSION_NAME finished\"" }
+  ],
+  "provision": {
+    "copy": [".env", ".env.*"],
+    "commands": [],
+    "script": true
+  }
+}
+"#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn sample_config_is_valid() {
+        let c: Config = serde_json::from_str(SAMPLE_CONFIG).unwrap();
+        assert_eq!(c.default_agent.as_deref(), Some("claude"));
+        assert_eq!(c.keys.len(), 2);
+        assert_eq!(c.hooks[0].event, "session-end");
+    }
+
+    #[test]
+    fn merge_is_deep_for_objects_and_replaces_arrays() {
+        let mut a = json!({"agents": {"a": "1", "b": "2"}, "hooks": [1, 2], "mouse": true});
+        merge_json(
+            &mut a,
+            json!({"agents": {"b": "X", "c": "3"}, "hooks": [9], "mouse": false}),
+        );
+        assert_eq!(
+            a,
+            json!({"agents": {"a": "1", "b": "X", "c": "3"}, "hooks": [9], "mouse": false})
+        );
+    }
+
+    #[test]
+    fn legacy_keys_still_parse() {
+        let c: Config = serde_json::from_value(json!({
+            "agent": "aider --message",
+            "prefixKey": "C-a",
+            "keyBindings": [{"key": "r", "command": "refresh-client"}]
+        }))
+        .unwrap();
+        assert_eq!(c.default_agent.as_deref(), Some("aider --message"));
+        assert_eq!(c.prefix.as_deref(), Some("C-a"));
+        assert_eq!(c.keys[0].key, "r");
+    }
+
+    #[test]
+    fn agent_resolution() {
+        let mut c = Config::default();
+        assert!(c.resolve_agent(None).is_err());
+        c.agents.insert("cc".into(), "claude --verbose".into());
+        c.default_agent = Some("cc".into());
+        assert_eq!(c.resolve_agent(None).unwrap(), "claude --verbose");
+        assert_eq!(c.resolve_agent(Some("codex")).unwrap(), "codex");
+        assert!(c.resolve_agent(Some("  ")).is_err());
+    }
+
+    #[test]
+    fn script_never_embeds_prompt() {
+        assert_eq!(agent_script("claude"), "claude \"$GMUX_PROMPT\"");
+        assert_eq!(
+            agent_script("aider --message {prompt}"),
+            "aider --message \"$GMUX_PROMPT\""
+        );
+        assert_eq!(
+            agent_script("tool --p '{prompt}' -x"),
+            "tool --p \"$GMUX_PROMPT\" -x"
+        );
+        assert_eq!(agent_script("tool \"{prompt}\""), "tool \"$GMUX_PROMPT\"");
+        assert_eq!(
+            agent_script("a {prompt} b {prompt}"),
+            "a \"$GMUX_PROMPT\" b \"$GMUX_PROMPT\""
+        );
+    }
+
+    #[test]
+    fn worktree_base_default_and_override() {
+        let mut c = Config::default();
+        assert_eq!(
+            c.worktree_base(Path::new("/src/proj")),
+            PathBuf::from("/src/worktrees/proj")
+        );
+        c.worktree_dir = Some("/wt".into());
+        assert_eq!(
+            c.worktree_base(Path::new("/src/proj")),
+            PathBuf::from("/wt")
+        );
+        c.worktree_dir = Some(".wt".into());
+        assert_eq!(
+            c.worktree_base(Path::new("/src/proj")),
+            PathBuf::from("/src/proj/.wt")
+        );
+    }
+
+    #[test]
+    fn commit_message_template() {
+        assert_eq!(
+            Config::default().commit_message_for("x"),
+            "gmux: x agent changes"
+        );
+    }
+}

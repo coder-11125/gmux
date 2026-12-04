@@ -1,0 +1,110 @@
+//! `gmux <session> <prompt>`: create worktrees, start agents, optionally wait.
+
+use crate::cli::LaunchArgs;
+use crate::session::{self, Action, Env, FinishOpts, LaunchOpts};
+use crate::store::Status;
+use crate::ui;
+use crate::util::{install_interrupt_handler, INTERRUPTED};
+use anyhow::{anyhow, bail, Context, Result};
+use std::io::Read;
+use std::sync::atomic::Ordering;
+
+pub fn read_prompt(prompt: Option<String>, file: Option<std::path::PathBuf>) -> Result<String> {
+    match (prompt, file) {
+        (Some(p), _) if p == "-" => {
+            let mut s = String::new();
+            std::io::stdin()
+                .read_to_string(&mut s)
+                .context("cannot read prompt from stdin")?;
+            Ok(s.trim().to_string())
+        }
+        (Some(p), _) => Ok(p),
+        (None, Some(f)) => Ok(std::fs::read_to_string(&f)
+            .with_context(|| format!("cannot read prompt file {}", f.display()))?
+            .trim()
+            .to_string()),
+        (None, None) => bail!("missing prompt: gmux <session> <prompt> (or --prompt-file <file>)"),
+    }
+}
+
+pub fn run(a: LaunchArgs) -> Result<()> {
+    let name = a
+        .session
+        .clone()
+        .ok_or_else(|| anyhow!("missing session name"))?;
+    let prompt = read_prompt(a.prompt.clone(), a.prompt_file.clone())?;
+    let wait = a.wait || a.auto_merge;
+    if wait {
+        install_interrupt_handler();
+    }
+    let env = Env::load()?;
+    let opts = LaunchOpts {
+        name: name.clone(),
+        prompt,
+        agent: a.agent.clone(),
+        count: a.agents,
+        panes: a.panes,
+        base: a.base.clone(),
+        no_provision: a.no_provision,
+    };
+    let sessions = session::launch(&env, &opts)?;
+    ui::ok(format!(
+        "launched {} agent(s) — attach with: gmux attach {name}",
+        sessions.len()
+    ));
+    if !wait {
+        println!("  hint     gmux list · gmux diff {name} · gmux finish {name} --merge");
+        return Ok(());
+    }
+
+    let ids: Vec<String> = sessions.iter().map(|s| s.id.clone()).collect();
+    ui::tag(
+        "wait",
+        "until every agent exits (Ctrl-C stops waiting; agents keep running)",
+    );
+    if !session::wait_for(&env, &ids)? {
+        println!();
+        ui::tag(
+            "detach",
+            format!("stopped waiting; agents are still running. Later: gmux finish {name}"),
+        );
+        return Ok(());
+    }
+
+    let mut failures = 0;
+    for id in &ids {
+        if INTERRUPTED.load(Ordering::SeqCst) {
+            break;
+        }
+        let Some(s) = env.store.get(id)? else {
+            continue;
+        };
+        let action = if a.auto_merge {
+            if s.status == Status::Done {
+                Action::Merge
+            } else {
+                ui::warn(format!(
+                    "{id} did not finish cleanly ({}); not auto-merging",
+                    s.status.label()
+                ));
+                Action::Keep
+            }
+        } else if ui::is_interactive() {
+            Action::Ask
+        } else {
+            Action::Keep
+        };
+        let fo = FinishOpts {
+            action,
+            ..FinishOpts::default()
+        };
+        if let Err(e) = session::finish(&env, &s, &fo) {
+            ui::error(format!("{e:#}"));
+            failures += 1;
+        }
+    }
+    if failures > 0 {
+        bail!("{failures} session(s) could not be finished; they were left in place");
+    }
+    Ok(())
+}
