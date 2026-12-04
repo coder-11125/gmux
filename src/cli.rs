@@ -440,6 +440,52 @@ pub enum Command {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
+    /// Set up gmux for this repository (detects verify/share/setup commands)
+    Init {
+        /// Accept detected defaults without asking
+        #[arg(short = 'y', long)]
+        yes: bool,
+        /// Print the config instead of writing it
+        #[arg(long)]
+        print: bool,
+        #[arg(long)]
+        force: bool,
+    },
+    /// Finished sessions (merged, discarded, ...), newest first
+    History {
+        /// Only entries whose id, agent, prompt or outcome contain this
+        search: Option<String>,
+        #[arg(short = 'n', long, default_value_t = 20)]
+        limit: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Markdown report for a session (prompt, agent, size, verify, files)
+    Report {
+        session: String,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
+    /// Print a recorded agent log, even after the session is gone
+    Replay {
+        /// Session id or unique prefix
+        session: String,
+        /// Keep terminal escape sequences
+        #[arg(long)]
+        raw: bool,
+        /// Only the last N lines
+        #[arg(short = 'n', long)]
+        lines: Option<usize>,
+    },
+    /// Generate man pages (stdout, or into --dir)
+    Man {
+        #[arg(long)]
+        dir: Option<PathBuf>,
+    },
+    /// Serve gmux as an MCP server on stdio (tools: launch, list, status, log, diff, ask, finish)
+    Mcp,
+    /// Live terminal dashboard of all sessions
+    Ui,
     /// List prompt templates
     Prompts,
     /// List agent presets and whether they are installed
@@ -805,6 +851,8 @@ pub enum ConfigCmd {
     },
     /// Validate configuration and report problems
     Check,
+    /// Print a JSON Schema for configuration files (for editor completion)
+    Schema,
 }
 
 #[cfg(test)]

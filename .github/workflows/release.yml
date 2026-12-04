@@ -40,6 +40,17 @@ jobs:
         with:
           name: gmux-${{ matrix.target }}
           path: gmux-${{ matrix.target }}.tar.gz
+      - name: Man pages
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        run: |
+          mkdir -p man
+          ./target/${{ matrix.target }}/release/gmux man --dir man
+          tar -czf gmux-man.tar.gz man
+      - uses: actions/upload-artifact@v4
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        with:
+          name: gmux-man
+          path: gmux-man.tar.gz
 
   publish:
     needs: build
@@ -51,7 +62,7 @@ jobs:
           merge-multiple: true
       - name: Checksums
         working-directory: artifacts
-        run: sha256sum gmux-*.tar.gz > SHA256SUMS
+        run: sha256sum gmux-*-*.tar.gz > SHA256SUMS
       - name: Publish
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

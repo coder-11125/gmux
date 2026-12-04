@@ -2139,3 +2139,169 @@ fn remote_runs_gmux_over_ssh_with_safe_quoting() {
     );
     assert!(cmd.contains("--merge"));
 }
+
+// ---------------------------------------------------------------------------
+// Records, init, schema, man pages, MCP
+// ---------------------------------------------------------------------------
+
+#[test]
+fn history_report_and_replay_outlive_the_session() {
+    let fx = Fx::new();
+    fx.gmux_ok(&["rec", "Add the widget", "-A", &fx.agent("ok.sh")]);
+    let s = fx.wait_status("rec-", "done");
+    let id = id_of(&s);
+
+    let report = fx.gmux_ok(&["report", &id]);
+    assert!(
+        report.contains("# rec") && report.contains("Add the widget"),
+        "{report}"
+    );
+    assert!(
+        report.contains("agent-output.txt") && report.contains("1 commit(s)"),
+        "{report}"
+    );
+    let file = fx.root.join("report.md");
+    fx.gmux_ok(&["report", &id, "-o", file.to_str().unwrap()]);
+    assert!(std::fs::read_to_string(&file).unwrap().contains(&id));
+
+    fx.gmux_ok(&["finish", &id, "--merge"]);
+    assert!(fx.sessions().is_empty());
+    let h = fx.gmux_ok(&["history"]);
+    assert!(h.contains(&id) && h.contains("merged"), "{h}");
+    assert!(fx.gmux_ok(&["history", "widget"]).contains(&id));
+    assert!(fx
+        .gmux_ok(&["history", "nonexistent-term"])
+        .contains("No finished"));
+    let json: Value = serde_json::from_str(&fx.gmux_ok(&["history", "--json"])).unwrap();
+    assert_eq!(json[0]["outcome"], "merged");
+
+    // The recorded log is still readable once the pane and session are gone.
+    let replay = fx.gmux_ok(&["replay", &id]);
+    let _ = replay; // the ok.sh agent prints nothing; the lookup itself must succeed
+    assert!(!fx.gmux(&["replay", "zzz-nope"]).status.success());
+}
+
+#[test]
+fn init_detects_the_project_and_writes_config() {
+    let fx = Fx::new();
+    sh(
+        &fx.repo,
+        "printf '[package]\\nname=\"x\"\\n' > Cargo.toml && printf 'target/\\n' > .gitignore && mkdir target && git add -A && git commit -qm cargo",
+    );
+    let preview = fx.gmux_ok(&["init", "--print"]);
+    assert!(
+        preview.contains("cargo test") && preview.contains("\"target\""),
+        "{preview}"
+    );
+    assert!(
+        !fx.repo.join(".gmux/config.json").exists(),
+        "--print writes nothing"
+    );
+
+    let o = fx.gmux(&["init"]);
+    assert!(
+        !o.status.success(),
+        "asks questions: needs a terminal or --yes"
+    );
+    fx.gmux_ok(&["init", "--yes"]);
+    let cfg: Value =
+        serde_json::from_str(&std::fs::read_to_string(fx.repo.join(".gmux/config.json")).unwrap())
+            .unwrap();
+    assert_eq!(cfg["verify"][0], "cargo test");
+    assert!(
+        !fx.gmux(&["init", "--yes"]).status.success(),
+        "refuses to overwrite"
+    );
+    fx.gmux_ok(&["init", "--yes", "--force"]);
+    fx.gmux_ok(&["config", "check"]);
+}
+
+#[test]
+fn schema_and_man_pages_are_generated() {
+    let fx = Fx::new();
+    let schema: Value = serde_json::from_str(&fx.gmux_ok(&["config", "schema"])).unwrap();
+    assert!(schema["properties"]["verify"].is_object());
+    let dir = fx.root.join("man");
+    std::fs::create_dir_all(&dir).unwrap();
+    fx.gmux_ok(&["man", "--dir", dir.to_str().unwrap()]);
+    assert!(dir.join("gmux.1").exists() && dir.join("gmux-finish.1").exists());
+    assert!(fx.gmux_ok(&["man"]).contains(".TH gmux"));
+}
+
+#[test]
+fn mcp_server_drives_gmux_over_stdio() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::Stdio;
+    let fx = Fx::new();
+    let mut child = fx
+        .cmd_in(&fx.repo)
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let mut send = |v: &Value| {
+        writeln!(stdin, "{v}").unwrap();
+        stdin.flush().unwrap();
+    };
+    let mut recv = || -> Value {
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    };
+    macro_rules! call {
+        ($v:expr $(,)?) => {{
+            send(&$v);
+            recv()
+        }};
+    }
+    let init = call!(serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}));
+    assert_eq!(init["result"]["serverInfo"]["name"], "gmux");
+    send(&serde_json::json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
+    let tools = call!(serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}));
+    assert!(tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|t| t["name"] == "gmux_launch"));
+
+    let launched = call!(
+        serde_json::json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{
+        "name":"gmux_launch","arguments":{"name":"viamcp","prompt":"from mcp","agent":fx.agent("ok.sh")}}}),
+    );
+    assert_eq!(launched["result"]["isError"], false, "{launched}");
+    fx.wait_status("viamcp-", "done");
+
+    let list = call!(
+        serde_json::json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{
+        "name":"gmux_list","arguments":{}}}),
+    );
+    let text = list["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("viamcp-"), "{text}");
+
+    let refused = call!(
+        serde_json::json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{
+        "name":"gmux_finish","arguments":{"session":"viamcp","action":"discard"}}}),
+    );
+    assert_eq!(refused["result"]["isError"], true);
+    assert_eq!(
+        fx.sessions().len(),
+        1,
+        "discard without confirm=true changes nothing"
+    );
+
+    let merged = call!(
+        serde_json::json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{
+        "name":"gmux_finish","arguments":{"session":"viamcp","action":"merge"}}}),
+    );
+    assert_eq!(merged["result"]["isError"], false, "{merged}");
+    assert!(fx.sessions().is_empty());
+    assert_eq!(
+        std::fs::read_to_string(fx.repo.join("agent-output.txt")).unwrap(),
+        "from mcp"
+    );
+    let _ = child.kill();
+    let _ = child.wait();
+}

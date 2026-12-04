@@ -6,11 +6,13 @@ pub mod flow;
 pub mod gc;
 pub mod gitcmd;
 pub mod history;
+pub mod init;
 pub mod land;
 pub mod launch;
 pub mod misc;
 pub mod orch;
 pub mod pane;
+pub mod records;
 pub mod sessions;
 pub mod tmuxconf;
 pub mod update;
@@ -142,6 +144,21 @@ pub fn run(cli: Cli) -> Result<()> {
         Some(Command::Prompt) => flow::prompt(),
         Some(Command::Open { session, editor }) => flow::open(&session, editor.as_deref()),
         Some(Command::Remote { host, args }) => flow::remote(&host, &args),
+        Some(Command::Init { yes, print, force }) => init::run(yes, print, force),
+        Some(Command::History {
+            search,
+            limit,
+            json,
+        }) => records::history(search.as_deref(), limit, json),
+        Some(Command::Report { session, output }) => records::report(&session, output),
+        Some(Command::Replay {
+            session,
+            raw,
+            lines,
+        }) => records::replay(&session, raw, lines),
+        Some(Command::Man { dir }) => init::man(dir.as_deref()),
+        Some(Command::Mcp) => crate::mcp::serve(),
+        Some(Command::Ui) => crate::tui::run(),
         Some(Command::Prompts) => misc::prompts(),
         Some(Command::Agents) => misc::agents(),
         Some(Command::Watch { once }) => sessions::watch(once),

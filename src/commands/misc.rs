@@ -155,6 +155,7 @@ pub fn config(cmd: ConfigCmd) -> Result<()> {
             ui::ok(format!("wrote {}", path.display()));
             Ok(())
         }
+        ConfigCmd::Schema => crate::commands::init::print_schema(),
         ConfigCmd::Check => {
             let cfg = Config::load(root.as_deref(), &cwd)?;
             let mut problems = 0;
