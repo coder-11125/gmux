@@ -203,6 +203,8 @@ pub struct Config {
     /// How to resume an agent, keyed by program name (`claude`) — `{prompt}` allowed.
     pub resume: BTreeMap<String, String>,
     pub sandbox: Sandbox,
+    /// Editor for `gmux open` (default: $VISUAL, $EDITOR, then `code`).
+    pub editor: Option<String>,
     /// Give each session its own dev-server port starting here (`GMUX_PORT`).
     pub port_base: Option<u16>,
     /// Refuse to merge when the agent's changes contain secrets.
@@ -249,6 +251,7 @@ impl Default for Config {
             max_parallel: None,
             resume: BTreeMap::new(),
             sandbox: Sandbox::default(),
+            editor: None,
             port_base: None,
             secret_scan: true,
             secret_allow: Vec::new(),

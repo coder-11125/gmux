@@ -404,6 +404,42 @@ pub enum Command {
     },
     /// Scan a session's changes for secrets
     Scan { session: String },
+    /// One window showing a live view of every running session
+    Tile {
+        /// Include finished sessions
+        #[arg(long)]
+        all: bool,
+        /// Attach to the tile window afterwards
+        #[arg(long)]
+        attach: bool,
+    },
+    /// Pick a session (fzf if installed) and switch to its window
+    Jump { session: Option<String> },
+    /// Start agents again for sessions that lost their tmux window (e.g. after a reboot)
+    Restore {
+        sessions: Vec<String>,
+        #[arg(long)]
+        all: bool,
+    },
+    /// Print a session's worktree path (see `shell-init` for `gcd`)
+    Path { session: String },
+    /// Print shell functions: gcd, prompt segment, completions
+    ShellInit { shell: String },
+    /// Short status for a shell prompt
+    Prompt,
+    /// Open a session's worktree in your editor
+    Open {
+        session: String,
+        /// Editor command (default: config `editor`, $VISUAL, $EDITOR, code)
+        #[arg(long)]
+        editor: Option<String>,
+    },
+    /// Run gmux on another machine over SSH
+    Remote {
+        host: String,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
     /// List prompt templates
     Prompts,
     /// List agent presets and whether they are installed

@@ -2,6 +2,7 @@
 
 pub mod diff;
 pub mod doctor;
+pub mod flow;
 pub mod gc;
 pub mod gitcmd;
 pub mod history;
@@ -133,6 +134,14 @@ pub fn run(cli: Cli) -> Result<()> {
             yes,
         }) => gc::gc(older, prune, force, yes),
         Some(Command::Scan { session }) => gc::scan(&session),
+        Some(Command::Tile { all, attach }) => flow::tile(all, attach),
+        Some(Command::Jump { session }) => flow::jump(session.as_deref()),
+        Some(Command::Restore { sessions, all }) => flow::restore(&sessions, all),
+        Some(Command::Path { session }) => flow::path(&session),
+        Some(Command::ShellInit { shell }) => flow::shell_init(&shell),
+        Some(Command::Prompt) => flow::prompt(),
+        Some(Command::Open { session, editor }) => flow::open(&session, editor.as_deref()),
+        Some(Command::Remote { host, args }) => flow::remote(&host, &args),
         Some(Command::Prompts) => misc::prompts(),
         Some(Command::Agents) => misc::agents(),
         Some(Command::Watch { once }) => sessions::watch(once),

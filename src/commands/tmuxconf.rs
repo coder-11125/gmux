@@ -38,6 +38,12 @@ pub fn render_conf(cfg: &Config, exe: &Path) -> String {
         };
         s.push_str(&format!("set -g status-right '{call} %H:%M'\n"));
     }
+    let exe_s = exe.display();
+    s.push_str("# gmux: J = jump to a session, T = tile all running sessions\n");
+    s.push_str(&format!(
+        "bind-key J display-popup -E -w 80% -h 60% '\"{exe_s}\" jump'\n"
+    ));
+    s.push_str(&format!("bind-key T run-shell '\"{exe_s}\" tile'\n"));
     for k in &cfg.keys {
         if !k.description.is_empty() {
             s.push_str(&format!("# {}\n", k.description));

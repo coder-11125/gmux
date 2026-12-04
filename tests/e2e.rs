@@ -2038,3 +2038,104 @@ fn symlink_share_is_refused_when_the_ignore_pattern_would_not_cover_it() {
     let s = fx.wait_status("lk-", "done");
     assert!(std::fs::symlink_metadata(wt_of(&s).join("cache")).is_err());
 }
+
+// ---------------------------------------------------------------------------
+// Workflow: tile, restore, path/open/prompt/shell-init, remote
+// ---------------------------------------------------------------------------
+
+#[test]
+fn tile_shows_every_running_session_in_one_window() {
+    let fx = Fx::new();
+    fx.gmux_ok(&["t", "x", "-A", &fx.agent("sleep.sh"), "-a", "3"]);
+    fx.gmux_ok(&["tile"]);
+    let wins = fx.tmux(&["list-windows", "-a", "-F", "#{window_name} #{window_panes}"]);
+    assert!(wins.lines().any(|l| l == "gmux-tile 3"), "{wins}");
+    // Re-running replaces the window rather than adding another.
+    fx.gmux_ok(&["tile"]);
+    let wins = fx.tmux(&["list-windows", "-a", "-F", "#{window_name}"]);
+    assert_eq!(wins.lines().filter(|l| *l == "gmux-tile").count(), 1);
+}
+
+#[test]
+fn restore_brings_back_sessions_after_the_tmux_server_dies() {
+    let fx = Fx::new();
+    fx.gmux_ok(&["rs", "x", "-A", &fx.agent("sleep.sh")]);
+    let id = id_of(&fx.sessions()[0]);
+    fx.tmux(&["kill-server"]);
+    let s = fx.wait_status("rs-", "lost");
+    assert_eq!(id_of(&s), id);
+
+    fx.gmux_ok(&["restore", "--all"]);
+    let s = fx.wait_status("rs-", "running");
+    assert_eq!(id_of(&s), id, "same session, same worktree");
+    assert!(fx
+        .tmux(&["list-panes", "-a", "-F", "#{pane_id}"])
+        .contains(s["pane_id"].as_str().unwrap()));
+    let o = fx.gmux(&["restore", "--all"]);
+    assert!(out(&o).contains("nothing to restore"));
+}
+
+#[test]
+fn path_open_prompt_and_shell_init() {
+    let fx = Fx::new();
+    fx.gmux_ok(&["nav", "x", "-A", &fx.agent("sleep.sh")]);
+    let s = fx.sessions().remove(0);
+    let wt = wt_of(&s);
+    assert_eq!(
+        fx.gmux_ok(&["path", &id_of(&s)]).trim(),
+        wt.display().to_string()
+    );
+
+    fx.script_in_root(
+        "ed.sh",
+        "#!/bin/sh\nprintf '%s' \"$1\" > \"$(dirname \"$0\")/opened.txt\"\n",
+    );
+    let ed = fx.root.join("ed.sh");
+    let _ = Command::new(&ed).arg("warm").output();
+    fx.gmux_ok(&["open", &id_of(&s), "--editor", ed.to_str().unwrap()]);
+    assert_eq!(
+        std::fs::read_to_string(fx.root.join("opened.txt")).unwrap(),
+        wt.display().to_string()
+    );
+
+    assert!(fx.gmux_ok(&["prompt"]).starts_with("[gmux ▶1"));
+    let init = fx.gmux_ok(&["shell-init", "bash"]);
+    assert!(
+        init.contains("gcd()") && init.contains("completions bash"),
+        "{init}"
+    );
+    assert!(!fx.gmux(&["shell-init", "tcsh"]).status.success());
+    assert!(fx.gmux_ok(&["tmux-conf"]).contains("bind-key J"));
+}
+
+#[test]
+fn remote_runs_gmux_over_ssh_with_safe_quoting() {
+    let fx = Fx::new();
+    let bin = fx.root.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let log = fx.root.join("ssh.log");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let p = bin.join("ssh");
+        std::fs::write(
+            &p,
+            format!(
+                "#!/bin/sh\nfor a in \"$@\"; do echo \"arg:$a\" >> '{}'; done\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = Command::new(&p).output();
+        let _ = std::fs::remove_file(&log);
+    }
+    fx.gmux_ok(&["remote", "me@box", "finish", "x y; rm -rf /", "--merge"]);
+    let l = std::fs::read_to_string(&log).unwrap();
+    assert!(l.contains("arg:-t") && l.contains("arg:me@box"), "{l}");
+    let cmd = l.lines().find(|x| x.contains("gmux")).unwrap();
+    assert!(
+        cmd.contains("'x y; rm -rf /'"),
+        "arguments are quoted for the remote shell: {cmd}"
+    );
+    assert!(cmd.contains("--merge"));
+}
