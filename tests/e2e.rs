@@ -19,6 +19,9 @@ const SCRIPTS: &[(&str, &str)] = &[
     ("two.sh", "#!/bin/sh\necho 1 > a.txt; git add -A; git commit -qm one\necho 2 > b.txt; git add -A; git commit -qm two\n"),
     ("both.sh", "#!/bin/sh\necho c > committed.txt; git add -A; git commit -qm c\necho u >> file.txt\n"),
     ("needscopy.sh", "#!/bin/sh\ncp agent-output.txt copied.txt\ngit add -A && git commit -qm copied\n"),
+    ("leak.sh", "#!/bin/sh\necho 'key = \"AKIAIOSFODNN7EXAMPLE\"' > cfg.txt\ngit add -A && git commit -qm leak\n"),
+    ("port.sh", "#!/bin/sh\nprintf '%s' \"$GMUX_PORT\" > port.txt\n"),
+    ("escape.sh", "#!/bin/sh\necho inside > inside.txt\necho hacked > \"$1\"\n"),
     ("fixer.sh", "#!/bin/sh\nprintf GOOD > agent-output.txt\ngit add -A && git commit -qm fixed\n"),
     ("ask.sh", "#!/bin/sh\necho 'Do you want to proceed? (y/n)'\nsleep 300\n"),
     ("costly.sh", "#!/bin/sh\necho 'Total cost: $9.99'\nsleep 300\n"),
@@ -1857,4 +1860,181 @@ fn git_revert_cherry_pick_and_fixup() {
         std::fs::read_to_string(fx.repo.join("one.txt")).unwrap(),
         "one fixed"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Isolation: secrets, ports, shared caches, gc, sandbox
+// ---------------------------------------------------------------------------
+
+#[test]
+fn secret_scan_blocks_merge_until_allowed() {
+    let fx = Fx::new();
+    fx.gmux_ok(&["leaky", "x", "-A", &fx.agent("leak.sh")]);
+    let s = fx.wait_status("leaky-", "done");
+    let id = id_of(&s);
+    let o = fx.gmux(&["finish", &id, "--merge"]);
+    assert!(!o.status.success());
+    assert!(
+        err(&o).contains("AWS access key") && err(&o).contains("cfg.txt:1"),
+        "{}",
+        err(&o)
+    );
+    assert!(!err(&o).contains("EXAMPLE"), "findings are redacted");
+    assert!(!fx.repo.join("cfg.txt").exists());
+    assert!(!fx.gmux(&["scan", &id]).status.success());
+
+    fx.gmux_ok(&["finish", &id, "--merge", "--allow-secrets"]);
+    assert!(fx.repo.join("cfg.txt").exists());
+}
+
+#[test]
+fn every_session_gets_its_own_port() {
+    let fx = Fx::new();
+    fx.write_repo_config(r#"{"port_base": 41350}"#);
+    fx.gmux_ok(&["ports", "x", "-A", &fx.agent("port.sh"), "-a", "2"]);
+    let mut seen = Vec::new();
+    for s in fx.sessions() {
+        let s = fx.wait_status(&id_of(&s), "done");
+        let port = s["port"].as_u64().unwrap();
+        assert!((41350..43350).contains(&port));
+        let written = std::fs::read_to_string(wt_of(&s).join("port.txt")).unwrap();
+        assert_eq!(written, port.to_string());
+        seen.push(port);
+    }
+    seen.sort();
+    seen.dedup();
+    assert_eq!(seen.len(), 2, "ports are distinct");
+}
+
+#[test]
+fn shared_directories_are_cloned_or_linked_but_only_when_ignored() {
+    let fx = Fx::new();
+    sh(
+        &fx.repo,
+        "printf 'deps/\\ndeps2\\n' > .gitignore && git add -A && git commit -qm ignore && \
+         mkdir deps deps2 plain && echo lib > deps/lib.txt && echo lib2 > deps2/lib.txt && echo p > plain/p.txt",
+    );
+    fx.write_repo_config(r#"{"provision": {"share": ["deps", "deps2:symlink", "plain"]}}"#);
+    let o = fx.gmux(&["sh", "x", "-A", &fx.agent("dirty.sh")]);
+    assert!(o.status.success(), "{}{}", out(&o), err(&o));
+    assert!(err(&o).contains("not sharing 'plain'"), "{}", err(&o));
+    let s = fx.wait_status("sh-", "done");
+    let wt = wt_of(&s);
+    assert_eq!(
+        std::fs::read_to_string(wt.join("deps/lib.txt")).unwrap(),
+        "lib\n"
+    );
+    assert!(!std::fs::symlink_metadata(wt.join("deps"))
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert!(std::fs::symlink_metadata(wt.join("deps2"))
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert!(!wt.join("plain").exists());
+    // Shared directories are ignored, so they never end up in the auto-commit.
+    fx.gmux_ok(&["finish", &id_of(&s), "--merge"]);
+    assert!(fx
+        .git(&fx.repo, &["ls-files"])
+        .lines()
+        .all(|f| !f.starts_with("deps")));
+}
+
+#[test]
+fn gc_reports_and_prunes_only_what_is_safe() {
+    let fx = Fx::new();
+    fx.gmux_ok(&["empty", "x", "-A", "true"]);
+    fx.wait_status("empty-", "done");
+    fx.gmux_ok(&["work", "KEEP", "-A", &fx.agent("ok.sh")]);
+    fx.wait_status("work-", "done");
+    let logs = fx.home.join(".gmux/logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    std::fs::write(logs.join("ghost-deadbeef.log"), "old").unwrap();
+
+    let t = fx.gmux_ok(&["gc"]);
+    assert!(t.contains("no changes") && t.contains("1 log file"), "{t}");
+    assert_eq!(fx.sessions().len(), 2, "gc without --prune removes nothing");
+
+    let o = fx.gmux(&["gc", "--prune"]);
+    assert!(!o.status.success(), "needs --yes without a terminal");
+    fx.gmux_ok(&["gc", "--prune", "--yes"]);
+    let left = fx.sessions();
+    assert_eq!(left.len(), 1);
+    assert!(
+        id_of(&left[0]).starts_with("work-"),
+        "unmerged work survives gc"
+    );
+    assert!(!logs.join("ghost-deadbeef.log").exists());
+}
+
+fn seatbelt_usable() -> bool {
+    cfg!(target_os = "macos")
+        && Command::new("sandbox-exec")
+            .args(["-p", "(version 1)(allow default)", "true"])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+}
+
+#[test]
+fn sandbox_confines_writes_to_the_worktree() {
+    if !seatbelt_usable() {
+        eprintln!("skipped: sandbox-exec is not usable here");
+        return;
+    }
+    let fx = Fx::new();
+    let outside = fx.repo.join("escaped.txt");
+    let outside_s = outside.display().to_string();
+
+    fx.gmux_ok(&["free", &outside_s, "-A", &fx.agent("escape.sh")]);
+    fx.wait_status("free-", "done");
+    assert!(
+        outside.exists(),
+        "without a sandbox the agent can write anywhere"
+    );
+    std::fs::remove_file(&outside).unwrap();
+
+    fx.gmux_ok(&[
+        "boxed",
+        &outside_s,
+        "-A",
+        &fx.agent("escape.sh"),
+        "--sandbox",
+    ]);
+    let s = fx.wait_status("boxed-", "failed");
+    assert!(
+        !outside.exists(),
+        "the sandbox blocked the write outside the worktree"
+    );
+    assert_eq!(
+        std::fs::read_to_string(wt_of(&s).join("inside.txt")).unwrap(),
+        "inside\n"
+    );
+    assert_eq!(s["sandbox"], true);
+}
+
+#[test]
+fn sandbox_flag_fails_early_when_unavailable() {
+    let fx = Fx::new();
+    fx.write_repo_config(r#"{"sandbox": {"mode": "nonsense"}}"#);
+    let o = fx.gmux(&["nb", "x", "-A", "true", "--sandbox"]);
+    assert!(!o.status.success());
+    assert!(err(&o).contains("unknown sandbox mode"), "{}", err(&o));
+    assert!(fx.sessions().is_empty(), "nothing was created");
+}
+
+#[test]
+fn symlink_share_is_refused_when_the_ignore_pattern_would_not_cover_it() {
+    let fx = Fx::new();
+    sh(
+        &fx.repo,
+        "printf 'cache/\\n' > .gitignore && git add -A && git commit -qm ignore && mkdir cache && echo c > cache/c.txt",
+    );
+    fx.write_repo_config(r#"{"provision": {"share": ["cache:symlink"]}}"#);
+    let o = fx.gmux(&["lk", "x", "-A", &fx.agent("dirty.sh")]);
+    assert!(o.status.success(), "{}{}", out(&o), err(&o));
+    assert!(err(&o).contains("not linking 'cache'"), "{}", err(&o));
+    let s = fx.wait_status("lk-", "done");
+    assert!(std::fs::symlink_metadata(wt_of(&s).join("cache")).is_err());
 }

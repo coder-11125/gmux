@@ -69,6 +69,9 @@ pub struct Provision {
     pub commands: Vec<String>,
     /// Run `<repo>/.gmux/provision.sh <worktree>` if present.
     pub script: bool,
+    /// Heavy gitignored directories (`node_modules`, `target`, `.venv`) shared
+    /// into each worktree as copy-on-write clones. Append `:symlink` to link instead.
+    pub share: Vec<String>,
 }
 
 impl Default for Provision {
@@ -83,6 +86,7 @@ impl Default for Provision {
             ],
             commands: Vec::new(),
             script: true,
+            share: Vec::new(),
         }
     }
 }
@@ -110,6 +114,33 @@ impl Default for Notify {
                 .iter()
                 .map(|s| s.to_string())
                 .collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Sandbox {
+    /// Sandbox every agent (also `--sandbox`).
+    pub enabled: bool,
+    /// `auto` (default), `seatbelt` (macOS), `bwrap` (Linux) or `docker`.
+    pub mode: Option<String>,
+    /// Allow outbound network (agents need their API; default true).
+    pub network: bool,
+    /// Extra writable paths, e.g. `~/.my-agent`.
+    pub writable: Vec<String>,
+    /// Docker image for `mode = "docker"`.
+    pub image: Option<String>,
+}
+
+impl Default for Sandbox {
+    fn default() -> Self {
+        Sandbox {
+            enabled: false,
+            mode: None,
+            network: true,
+            writable: Vec::new(),
+            image: None,
         }
     }
 }
@@ -171,6 +202,13 @@ pub struct Config {
     pub max_parallel: Option<usize>,
     /// How to resume an agent, keyed by program name (`claude`) — `{prompt}` allowed.
     pub resume: BTreeMap<String, String>,
+    pub sandbox: Sandbox,
+    /// Give each session its own dev-server port starting here (`GMUX_PORT`).
+    pub port_base: Option<u16>,
+    /// Refuse to merge when the agent's changes contain secrets.
+    pub secret_scan: bool,
+    /// Regexes of lines the secret scan should ignore.
+    pub secret_allow: Vec<String>,
     /// Snapshot each running session's worktree this often ("5m"; "off" disables).
     pub checkpoint: Option<String>,
     /// Record session/agent/prompt in git notes and commit trailers.
@@ -210,6 +248,10 @@ impl Default for Config {
             max_cost: None,
             max_parallel: None,
             resume: BTreeMap::new(),
+            sandbox: Sandbox::default(),
+            port_base: None,
+            secret_scan: true,
+            secret_allow: Vec::new(),
             checkpoint: Some("5m".into()),
             provenance: true,
             submodules: true,

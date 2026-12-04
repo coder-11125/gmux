@@ -84,6 +84,13 @@ pub fn run(a: LaunchArgs) -> Result<()> {
         then: a.then.clone(),
         max_parallel: a.max_parallel,
         sparse: a.sparse.clone(),
+        sandbox: if a.sandbox {
+            Some(true)
+        } else if a.no_sandbox {
+            Some(false)
+        } else {
+            None
+        },
     };
     let sessions = session::launch(&env, &opts)?;
     ui::ok(format!(

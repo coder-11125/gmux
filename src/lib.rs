@@ -8,6 +8,8 @@ pub mod hooks;
 pub mod notify;
 pub mod prompts;
 pub mod provision;
+pub mod sandbox;
+pub mod secrets;
 pub mod session;
 pub mod store;
 pub mod supervise;

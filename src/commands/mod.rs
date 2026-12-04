@@ -2,6 +2,7 @@
 
 pub mod diff;
 pub mod doctor;
+pub mod gc;
 pub mod gitcmd;
 pub mod history;
 pub mod land;
@@ -125,6 +126,13 @@ pub fn run(cli: Cli) -> Result<()> {
         Some(Command::Checkpoints { session }) => history::checkpoints(&session),
         Some(Command::Undo { session, which }) => history::undo(&session, &which),
         Some(Command::Provenance { rev }) => history::provenance(rev.as_deref()),
+        Some(Command::Gc {
+            older,
+            prune,
+            force,
+            yes,
+        }) => gc::gc(older, prune, force, yes),
+        Some(Command::Scan { session }) => gc::scan(&session),
         Some(Command::Prompts) => misc::prompts(),
         Some(Command::Agents) => misc::agents(),
         Some(Command::Watch { once }) => sessions::watch(once),

@@ -14,6 +14,7 @@ use crate::git;
 use crate::hooks::{self, Context as HookCtx};
 use crate::notify;
 use crate::provision;
+use crate::sandbox;
 use crate::store::{Session, Status, Store};
 use crate::supervise;
 use crate::tmux::{self, Tmux};
@@ -73,6 +74,8 @@ pub struct LaunchOpts {
     pub max_parallel: Option<usize>,
     /// Sparse-checkout these directories in the new worktrees.
     pub sparse: Vec<String>,
+    /// Force the sandbox on or off (default: the `sandbox.enabled` config).
+    pub sandbox: Option<bool>,
 }
 
 pub fn check_tmux() -> Result<()> {
@@ -127,6 +130,10 @@ pub fn launch(env: &Env, opts: &LaunchOpts) -> Result<Vec<Session>> {
     for spec in &opts.then {
         let (a, _) = split_stage(spec);
         env.cfg.resolve_agent(Some(a))?;
+    }
+    let sandboxed = opts.sandbox.unwrap_or(env.cfg.sandbox.enabled);
+    if sandboxed {
+        sandbox::detect(&env.cfg.sandbox)?;
     }
     let limit = opts.max_parallel.or(env.cfg.max_parallel);
     let mut slots = match limit {
@@ -213,6 +220,8 @@ pub fn launch(env: &Env, opts: &LaunchOpts) -> Result<Vec<Session>> {
                     Status::Queued
                 },
                 needs: opts.needs.clone(),
+                sandbox: sandboxed,
+                port: env.cfg.port_base.and_then(|b| allocate_port(env, b)),
                 max_parallel: limit,
                 then: opts.then.clone(),
                 created_at: now,
@@ -260,6 +269,19 @@ pub fn launch(env: &Env, opts: &LaunchOpts) -> Result<Vec<Session>> {
     Ok(sessions)
 }
 
+/// Lowest free port at or above `base` that no session holds and nothing listens on.
+pub fn allocate_port(env: &Env, base: u16) -> Option<u16> {
+    let used: Vec<u16> = env
+        .store
+        .sessions()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|s| s.port)
+        .collect();
+    (base..base.saturating_add(2000))
+        .find(|p| !used.contains(p) && std::net::TcpListener::bind(("127.0.0.1", *p)).is_ok())
+}
+
 fn warn_if_agent_missing(agent: &str) {
     let first = agent.split_whitespace().next().unwrap_or("");
     // Skip anything that is clearly shell syntax rather than a program name.
@@ -286,6 +308,10 @@ fn pane_env(env: &Env, s: &Session, prompt: &str) -> Result<Vec<(String, String)
         ),
         ("GMUX_BRANCH".to_string(), s.branch.clone()),
     ];
+    if let Some(port) = s.port {
+        v.push(("GMUX_PORT".to_string(), port.to_string()));
+        v.push(("PORT".to_string(), port.to_string()));
+    }
     if let Some(h) = std::env::var_os("GMUX_HOME").filter(|h| !h.is_empty()) {
         v.push((
             "GMUX_HOME".to_string(),
@@ -296,10 +322,27 @@ fn pane_env(env: &Env, s: &Session, prompt: &str) -> Result<Vec<(String, String)
     Ok(v)
 }
 
-fn pane_argv(agent: &str) -> Vec<String> {
+type PaneSpec = (Vec<(String, String)>, Vec<String>);
+
+/// Environment and argv for a pane running `agent_cmd` for session `s`:
+/// directly, or through the sandbox launcher.
+fn launch_spec(env: &Env, s: &Session, agent_cmd: &str, prompt: &str) -> Result<PaneSpec> {
+    let cfg = env.cfg_for(s);
+    let mut penv = pane_env(env, s, &cfg.with_context(&s.repo_root, prompt))?;
+    let script = if s.sandbox {
+        let launcher = sandbox::write_launcher(&env.store.dir().join("sandbox"), s, &cfg.sandbox)?;
+        penv.push(("GMUX_AGENT".into(), agent_script(agent_cmd)));
+        penv.push(("GMUX_SANDBOX".into(), launcher.display().to_string()));
+        "sh \"$GMUX_SANDBOX\"".to_string()
+    } else {
+        agent_script(agent_cmd)
+    };
+    Ok((penv, wrap_script(&script)))
+}
+
+fn wrap_script(agent_script: &str) -> Vec<String> {
     let script = format!(
-        "trap : INT; {}; code=$?; \"$GMUX_BIN\" _exit \"$GMUX_SESSION_ID\" \"$code\" >/dev/null 2>&1; exec \"${{SHELL:-sh}}\"",
-        agent_script(agent)
+        "trap : INT; {agent_script}; code=$?; \"$GMUX_BIN\" _exit \"$GMUX_SESSION_ID\" \"$code\" >/dev/null 2>&1; exec \"${{SHELL:-sh}}\""
     );
     vec!["sh".into(), "-c".into(), script, "gmux-agent".into()]
 }
@@ -318,8 +361,7 @@ fn start_agents(env: &Env, sessions: &mut [Session], opts: &LaunchOpts) -> Resul
         }
         let (window_id, pane_id) = {
             let s = &*slot;
-            let penv = pane_env(env, s, &env.cfg.with_context(&s.repo_root, &s.prompt))?;
-            let argv = pane_argv(&s.agent);
+            let (penv, argv) = launch_spec(env, s, &s.agent, &s.prompt)?;
             if opts.panes && started > 0 {
                 let (w, anchor) = first_pane.clone().expect("first pane exists");
                 let p =
@@ -408,14 +450,10 @@ fn open_agent_window(env: &Env, s: &Session, agent_cmd: &str, prompt: &str) -> R
     if !env.tmux.has_session(&s.tmux_session) {
         env.tmux.ensure_session(&s.tmux_session, &s.repo_root)?;
     }
-    let penv = pane_env(env, s, &cfg.with_context(&s.repo_root, prompt))?;
-    let (w, p) = env.tmux.new_window(
-        &s.tmux_session,
-        &s.worktree,
-        &s.name,
-        &penv,
-        &pane_argv(agent_cmd),
-    )?;
+    let (penv, argv) = launch_spec(env, s, agent_cmd, prompt)?;
+    let (w, p) = env
+        .tmux
+        .new_window(&s.tmux_session, &s.worktree, &s.name, &penv, &argv)?;
     if cfg.log_output {
         let _ = std::fs::create_dir_all(env.store.log_dir());
         let log = env.store.log_dir().join(format!("{}.log", s.id));
@@ -469,7 +507,7 @@ fn advance_stage(env: &Env, s: &Session) -> Result<()> {
     let (agent_spec, custom) = split_stage(&s.then[s.stage - 1]);
     let agent_cmd = cfg.resolve_agent(Some(agent_spec))?;
     let prompt = stage_prompt(s, custom);
-    let penv = pane_env(env, s, &cfg.with_context(&s.repo_root, &prompt))?;
+    let (penv, argv) = launch_spec(env, s, &agent_cmd, &prompt)?;
     env.store.update(&s.id, |r| {
         r.agent = agent_cmd.clone();
         r.waiting = false;
@@ -480,7 +518,7 @@ fn advance_stage(env: &Env, s: &Session) -> Result<()> {
         format!("{}: stage {} → {agent_cmd}", s.id, s.stage),
     );
     env.tmux
-        .respawn_pane(&s.pane_id, &s.worktree, &penv, &pane_argv(&agent_cmd))?;
+        .respawn_pane(&s.pane_id, &s.worktree, &penv, &argv)?;
     if cfg.log_output {
         let log = env.store.log_dir().join(format!("{}.log", s.id));
         let _ = env.tmux.pipe_pane(
@@ -765,6 +803,8 @@ pub struct FinishOpts {
     pub draft: bool,
     /// Skip git hooks for the auto-commit.
     pub no_hooks: bool,
+    /// Merge even if the secret scan finds something.
+    pub allow_secrets: bool,
 }
 
 impl Default for FinishOpts {
@@ -781,6 +821,7 @@ impl Default for FinishOpts {
             paths: Vec::new(),
             draft: false,
             no_hooks: false,
+            allow_secrets: false,
         }
     }
 }
@@ -1014,6 +1055,34 @@ fn verify_gate(env: &Env, s: &Session, cfg: &Config, opts: &FinishOpts) -> Resul
     Ok(())
 }
 
+fn secret_gate(s: &Session, cfg: &Config, opts: &FinishOpts) -> Result<()> {
+    if !cfg.secret_scan || opts.allow_secrets {
+        return Ok(());
+    }
+    let found =
+        crate::secrets::scan_range(&s.repo_root, &s.base_commit, &s.branch, &cfg.secret_allow)?;
+    if found.is_empty() {
+        return Ok(());
+    }
+    let list: Vec<String> = found
+        .iter()
+        .take(10)
+        .map(|f| {
+            if f.line > 0 {
+                format!("  {}:{}  {} ({})", f.file, f.line, f.kind, f.excerpt)
+            } else {
+                format!("  {}  {}", f.file, f.kind)
+            }
+        })
+        .collect();
+    bail!(
+        "{}: the changes look like they contain secrets ({} finding(s)):\n{}\nRemove them, or merge anyway with --allow-secrets (or set secret_allow in the config).",
+        s.id,
+        found.len(),
+        list.join("\n")
+    )
+}
+
 /// Locate the checkout of the base branch and make sure merging there is safe.
 fn merge_target(s: &Session) -> Result<PathBuf> {
     let target = git::worktree_for_branch(&s.repo_root, &s.base_branch)?.ok_or_else(|| {
@@ -1044,6 +1113,7 @@ fn take_paths(env: &Env, s: &Session, opts: &FinishOpts) -> Result<()> {
     let cfg = env.cfg_for(s);
     commit_stray_work(env, s, &cfg, opts)?;
     verify_gate(env, s, &cfg, opts)?;
+    secret_gate(s, &cfg, opts)?;
     let target = merge_target(s)?;
     let mut args: Vec<&str> = vec!["checkout", &s.branch, "--"];
     args.extend(opts.paths.iter().map(String::as_str));
@@ -1085,6 +1155,7 @@ fn open_pr(env: &Env, s: &Session, opts: &FinishOpts) -> Result<()> {
     }
     commit_stray_work(env, s, &cfg, opts)?;
     verify_gate(env, s, &cfg, opts)?;
+    secret_gate(s, &cfg, opts)?;
     if git::commits_between(&s.repo_root, &s.base_commit, &s.branch)? == 0 {
         bail!(
             "{}: nothing to propose, the branch has no new commits",
@@ -1178,6 +1249,7 @@ fn merge_session(env: &Env, s: &Session, squash: bool, opts: &FinishOpts) -> Res
 
     // 1b. The verify gate: nothing merges unless the checks pass.
     verify_gate(env, s, &cfg, opts)?;
+    secret_gate(s, &cfg, opts)?;
 
     let ahead = git::commits_between(repo, &s.base_commit, &s.branch)?;
     if ahead == 0 {

@@ -82,6 +82,8 @@ pub fn provision(cfg: &Config, repo_root: &Path, worktree: &Path) -> Result<()> 
         ui::tag("copy", rel.display().to_string());
     }
 
+    share_dirs(cfg, repo_root, worktree)?;
+
     let env = vec![
         (
             "GMUX_REPO_ROOT".to_string(),
@@ -105,6 +107,92 @@ pub fn provision(cfg: &Config, repo_root: &Path, worktree: &Path) -> Result<()> 
         run_setup(&cmd, worktree, &env)?;
     }
     Ok(())
+}
+
+/// Split `"path"` / `"path:symlink"` / `"path:clone"`.
+pub fn parse_share(spec: &str) -> (&str, bool) {
+    match spec.rsplit_once(':') {
+        Some((p, "symlink")) => (p, true),
+        Some((p, "clone")) => (p, false),
+        _ => (spec, false),
+    }
+}
+
+/// Make heavy gitignored directories available in the worktree without
+/// reinstalling: copy-on-write clones (APFS / reflink) or symlinks.
+fn share_dirs(cfg: &Config, repo_root: &Path, worktree: &Path) -> Result<()> {
+    for spec in &cfg.provision.share {
+        let (rel, symlink) = parse_share(spec);
+        let p = Path::new(rel);
+        if rel.is_empty()
+            || p.is_absolute()
+            || p.components().any(|c| matches!(c, Component::ParentDir))
+        {
+            bail!("provision.share entry '{spec}' must be a relative path inside the repository");
+        }
+        let src = repo_root.join(rel);
+        let dst = worktree.join(rel);
+        if !src.exists() || dst.symlink_metadata().is_ok() {
+            continue;
+        }
+        // An untracked, un-ignored directory would be committed by the auto-commit.
+        let ignored = crate::git::raw(repo_root, &["check-ignore", "-q", rel])
+            .map(|o| o.ok())
+            .unwrap_or(false);
+        if !ignored {
+            ui::warn(format!(
+                "not sharing '{rel}': it is not gitignored, so it would be committed"
+            ));
+            continue;
+        }
+        if let Some(parent) = dst.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        if symlink {
+            std::os::unix::fs::symlink(&src, &dst).with_context(|| format!("cannot link {rel}"))?;
+            // `dir/` patterns only match directories, not a symlink to one.
+            let link_ignored = crate::git::raw(worktree, &["check-ignore", "-q", rel])
+                .map(|o| o.ok())
+                .unwrap_or(false);
+            if !link_ignored {
+                let _ = std::fs::remove_file(&dst);
+                ui::warn(format!(
+                    "not linking '{rel}': a symlink is not matched by a directory pattern like '{rel}/'; \
+                     add '{rel}' (without the slash) to .gitignore"
+                ));
+                continue;
+            }
+            ui::tag("share", format!("{rel} (symlink)"));
+        } else {
+            clone_tree(&src, &dst).with_context(|| format!("cannot clone {rel}"))?;
+            ui::tag("share", format!("{rel} (clone)"));
+        }
+    }
+    Ok(())
+}
+
+/// Copy-on-write clone where the filesystem supports it, plain copy otherwise.
+fn clone_tree(src: &Path, dst: &Path) -> Result<()> {
+    use std::process::Command;
+    let attempts: Vec<Vec<&str>> = if cfg!(target_os = "macos") {
+        vec![vec!["-cR"], vec!["-R"]]
+    } else {
+        vec![vec!["-a", "--reflink=auto"], vec!["-a"]]
+    };
+    for flags in attempts {
+        let _ = std::fs::remove_dir_all(dst);
+        let ok = Command::new("cp")
+            .args(&flags)
+            .arg(src)
+            .arg(dst)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if ok {
+            return Ok(());
+        }
+    }
+    bail!("cp failed")
 }
 
 fn run_setup(command: &str, cwd: &Path, env: &[(String, String)]) -> Result<()> {
@@ -142,6 +230,14 @@ mod tests {
 
         let got = expand_patterns(d.path(), &[".env*".into()], &[".env.local".into()]).unwrap();
         assert_eq!(got, vec![PathBuf::from(".env")]);
+    }
+
+    #[test]
+    fn share_spec_parsing() {
+        assert_eq!(parse_share("node_modules"), ("node_modules", false));
+        assert_eq!(parse_share("target:symlink"), ("target", true));
+        assert_eq!(parse_share(".venv:clone"), (".venv", false));
+        assert_eq!(parse_share("a:b"), ("a:b", false));
     }
 
     #[test]

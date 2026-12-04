@@ -76,6 +76,12 @@ pub struct LaunchArgs {
     /// Do not start until these sessions are done (their work is merged in)
     #[arg(long = "needs", value_name = "SESSION")]
     pub needs: Vec<String>,
+    /// Confine the agent's file writes to its worktree (OS sandbox)
+    #[arg(long, conflicts_with = "no_sandbox")]
+    pub sandbox: bool,
+    /// Do not sandbox even if the config enables it
+    #[arg(long)]
+    pub no_sandbox: bool,
     /// Keep only these directories in the new worktrees (sparse checkout)
     #[arg(long, value_name = "DIR")]
     pub sparse: Vec<String>,
@@ -382,6 +388,22 @@ pub enum Command {
         /// Commit (default HEAD)
         rev: Option<String>,
     },
+    /// Show disk use per session; --prune removes merged/empty ones and orphans
+    Gc {
+        /// Only sessions that finished at least this long ago (e.g. 7d)
+        #[arg(long, value_name = "AGE")]
+        older: Option<String>,
+        /// Actually remove what is marked prunable
+        #[arg(long)]
+        prune: bool,
+        /// Also remove finished sessions with unmerged work (asks first)
+        #[arg(long)]
+        force: bool,
+        #[arg(short = 'y', long)]
+        yes: bool,
+    },
+    /// Scan a session's changes for secrets
+    Scan { session: String },
     /// List prompt templates
     Prompts,
     /// List agent presets and whether they are installed
@@ -445,6 +467,9 @@ pub struct FinishArgs {
     /// Skip the configured verify commands
     #[arg(long)]
     pub no_verify: bool,
+    /// Merge even if the secret scan flags the changes
+    #[arg(long)]
+    pub allow_secrets: bool,
     /// Skip git hooks (pre-commit) for the auto-commit
     #[arg(long)]
     pub no_hooks: bool,
