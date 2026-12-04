@@ -205,12 +205,18 @@ fn warn_if_agent_missing(agent: &str) {
     }
 }
 
-fn pane_env(env: &Env, s: &Session) -> Result<Vec<(String, String)>> {
+fn pane_env(env: &Env, s: &Session, prompt: &str) -> Result<Vec<(String, String)>> {
     let exe = std::env::current_exe().context("cannot locate the gmux executable")?;
     let mut v = vec![
-        ("GMUX_PROMPT".to_string(), s.prompt.clone()),
+        ("GMUX_PROMPT".to_string(), prompt.to_string()),
         ("GMUX_BIN".to_string(), exe.display().to_string()),
         ("GMUX_SESSION_ID".to_string(), s.id.clone()),
+        ("GMUX_SESSION_NAME".to_string(), s.name.clone()),
+        (
+            "GMUX_WORKTREE".to_string(),
+            s.worktree.display().to_string(),
+        ),
+        ("GMUX_BRANCH".to_string(), s.branch.clone()),
     ];
     if let Some(h) = std::env::var_os("GMUX_HOME").filter(|h| !h.is_empty()) {
         v.push((
@@ -236,7 +242,7 @@ fn start_agents(env: &Env, sessions: &mut [Session], opts: &LaunchOpts) -> Resul
     for (i, slot) in sessions.iter_mut().enumerate() {
         let (window_id, pane_id) = {
             let s = &*slot;
-            let penv = pane_env(env, s)?;
+            let penv = pane_env(env, s, &env.cfg.with_context(&s.repo_root, &s.prompt))?;
             let argv = pane_argv(&s.agent);
             if opts.panes && i > 0 {
                 let (w, anchor) = first_pane.clone().expect("first pane exists");
@@ -282,6 +288,73 @@ fn start_agents(env: &Env, sessions: &mut [Session], opts: &LaunchOpts) -> Resul
         }
     }
     Ok(())
+}
+
+/// Start the agent again in an existing session's worktree (after it exited,
+/// failed, timed out or was lost). `agent` overrides the command; otherwise the
+/// agent's resume command is used (`claude --continue`, or the same command).
+pub fn resume(
+    env: &Env,
+    s: &Session,
+    prompt: Option<&str>,
+    agent: Option<&str>,
+) -> Result<Session> {
+    check_tmux()?;
+    let s = env.store.get(&s.id)?.unwrap_or_else(|| s.clone());
+    if s.status == Status::Running && env.tmux.pane_exists(&s.pane_id) {
+        bail!(
+            "{}: the agent is still running (use `gmux ask` or `gmux send` to talk to it)",
+            s.id
+        );
+    }
+    if !s.worktree.is_dir() {
+        bail!("{}: worktree {} is gone", s.id, s.worktree.display());
+    }
+    let cfg = env.cfg_for(&s);
+    let agent_cmd = match agent {
+        Some(a) => cfg.resolve_agent(Some(a))?,
+        None => cfg.resume_command(&s.agent),
+    };
+    let prompt = prompt.unwrap_or("Continue where you left off.");
+    if env.tmux.pane_exists(&s.pane_id) {
+        close_tmux(env, &s);
+    }
+    if !env.tmux.has_session(&s.tmux_session) {
+        env.tmux.ensure_session(&s.tmux_session, &s.repo_root)?;
+    }
+    let penv = pane_env(env, &s, &cfg.with_context(&s.repo_root, prompt))?;
+    let (w, p) = env.tmux.new_window(
+        &s.tmux_session,
+        &s.worktree,
+        &s.name,
+        &penv,
+        &pane_argv(&agent_cmd),
+    )?;
+    if cfg.log_output {
+        let _ = std::fs::create_dir_all(env.store.log_dir());
+        let log = env.store.log_dir().join(format!("{}.log", s.id));
+        let _ = env.tmux.pipe_pane(
+            &p,
+            &format!("cat >> {}", util::sh_quote(&log.display().to_string())),
+        );
+    }
+    let updated = env.store.update(&s.id, |r| {
+        r.window_id = w.clone();
+        r.pane_id = p.clone();
+        r.status = Status::Running;
+        r.exit_code = None;
+        r.finished_at = None;
+        r.started_at = Some(Utc::now());
+        r.reason = None;
+        r.waiting = false;
+        r.last_hash = 0;
+        r.cost_usd = None;
+        r.verified = None;
+        r.agent = agent_cmd.clone();
+    })?;
+    supervise::spawn(env, &updated.id);
+    ui::tag("resume", format!("{} → {w}", updated.id));
+    Ok(updated)
 }
 
 /// Undo a partial launch: windows, worktrees, branches, records.

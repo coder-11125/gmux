@@ -169,6 +169,12 @@ pub struct Config {
     pub max_cost: Option<f64>,
     /// At most this many agents run at once; the rest are queued.
     pub max_parallel: Option<usize>,
+    /// How to resume an agent, keyed by program name (`claude`) — `{prompt}` allowed.
+    pub resume: BTreeMap<String, String>,
+    /// Text prepended to every prompt (project rules).
+    pub context: Option<String>,
+    /// File (relative to the repo root) prepended to every prompt.
+    pub context_file: Option<String>,
 }
 
 impl Default for Config {
@@ -195,6 +201,9 @@ impl Default for Config {
             cost_pattern: None,
             max_cost: None,
             max_parallel: None,
+            resume: BTreeMap::new(),
+            context: None,
+            context_file: None,
         }
     }
 }
@@ -272,7 +281,46 @@ impl Config {
             .agents
             .get(chosen)
             .cloned()
+            .or_else(|| builtin_agent(chosen).map(str::to_string))
             .unwrap_or_else(|| chosen.to_string()))
+    }
+
+    /// The command that continues a previous run of `agent` in the same worktree.
+    pub fn resume_command(&self, agent: &str) -> String {
+        let label = agent
+            .split_whitespace()
+            .next()
+            .and_then(|w| w.rsplit('/').next())
+            .unwrap_or("");
+        if let Some(r) = self.resume.get(label) {
+            return r.clone();
+        }
+        match label {
+            "claude" if !agent.contains("--continue") => format!("{agent} --continue"),
+            _ => agent.to_string(),
+        }
+    }
+
+    /// Project context (inline text and/or file) followed by the prompt.
+    pub fn with_context(&self, repo_root: &Path, prompt: &str) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(f) = &self.context_file {
+            let p = expand_tilde(f);
+            let p = if p.is_absolute() {
+                p
+            } else {
+                repo_root.join(p)
+            };
+            if let Ok(t) = std::fs::read_to_string(p) {
+                parts.push(t.trim().to_string());
+            }
+        }
+        if let Some(c) = &self.context {
+            parts.push(c.trim().to_string());
+        }
+        parts.push(prompt.to_string());
+        parts.retain(|p| !p.is_empty());
+        parts.join("\n\n")
     }
 
     pub fn worktree_base(&self, repo_root: &Path) -> PathBuf {
@@ -299,6 +347,20 @@ impl Config {
         self.commit_message.replace("{name}", name)
     }
 }
+
+/// Presets that work without any configuration. Flags are those of each
+/// tool's interactive mode; override them in `agents` if your version differs.
+pub fn builtin_agent(name: &str) -> Option<&'static str> {
+    match name {
+        "claude" => Some("claude"),
+        "codex" => Some("codex"),
+        "gemini" => Some("gemini -i"),
+        "aider" => Some("aider --message {prompt}"),
+        _ => None,
+    }
+}
+
+pub const BUILTIN_AGENTS: &[&str] = &["claude", "codex", "gemini", "aider"];
 
 /// Build the shell snippet that runs `agent` with the prompt taken from
 /// `$GMUX_PROMPT`. The prompt is never interpolated into the script text, so it
@@ -388,6 +450,8 @@ mod tests {
         c.default_agent = Some("cc".into());
         assert_eq!(c.resolve_agent(None).unwrap(), "claude --verbose");
         assert_eq!(c.resolve_agent(Some("codex")).unwrap(), "codex");
+        assert_eq!(c.resolve_agent(Some("gemini")).unwrap(), "gemini -i");
+        assert_eq!(c.resolve_agent(Some("./my-agent")).unwrap(), "./my-agent");
         assert!(c.resolve_agent(Some("  ")).is_err());
     }
 
@@ -426,6 +490,22 @@ mod tests {
             c.worktree_base(Path::new("/src/proj")),
             PathBuf::from("/src/proj/.wt")
         );
+    }
+
+    #[test]
+    fn resume_and_context() {
+        let mut c = Config::default();
+        assert_eq!(c.resume_command("claude"), "claude --continue");
+        assert_eq!(c.resume_command("claude --continue"), "claude --continue");
+        assert_eq!(c.resume_command("/bin/x --y"), "/bin/x --y");
+        c.resume.insert("aider".into(), "aider --restore".into());
+        assert_eq!(
+            c.resume_command("aider --message {prompt}"),
+            "aider --restore"
+        );
+        c.context = Some("RULES".into());
+        assert_eq!(c.with_context(Path::new("/"), "go"), "RULES\n\ngo");
+        assert_eq!(Config::default().with_context(Path::new("/"), "go"), "go");
     }
 
     #[test]

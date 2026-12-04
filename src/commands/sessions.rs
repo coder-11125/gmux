@@ -487,26 +487,106 @@ pub fn log(query: &str, follow: bool, lines: u32) -> Result<()> {
 }
 
 /// `gmux verify <session>` — run the configured verify commands now.
-pub fn verify(query: &str) -> Result<()> {
+/// With `fix > 0`, failures are handed to the agent and retried.
+pub fn verify(query: &str, fix: u32) -> Result<()> {
+    if fix > 0 {
+        install_interrupt_handler();
+    }
     let env = Env::load()?;
     let s = env.store.resolve(query)?;
     let cfg = env.cfg_for(&s);
     if cfg.verify.is_empty() {
         bail!("no \"verify\" commands are configured (add them to .gmux/config.json)");
     }
-    let out = crate::verify::run(&cfg, &s)?;
-    env.store.update(&s.id, |r| r.verified = Some(out.ok))?;
-    if out.ok {
-        ui::ok(format!("{} passed verification", s.id));
-        Ok(())
-    } else {
-        println!("{}", out.output);
-        bail!(
-            "{}: verification failed at `{}`",
-            s.id,
-            out.failed_cmd.unwrap_or_default()
-        )
+    let mut attempt = 0;
+    loop {
+        let out = crate::verify::run(&cfg, &s)?;
+        env.store.update(&s.id, |r| r.verified = Some(out.ok))?;
+        if out.ok {
+            ui::ok(format!("{} passed verification", s.id));
+            return Ok(());
+        }
+        let cmd = out.failed_cmd.clone().unwrap_or_default();
+        if attempt >= fix || INTERRUPTED.load(Ordering::SeqCst) {
+            println!("{}", out.output);
+            bail!("{}: verification failed at `{cmd}`", s.id);
+        }
+        attempt += 1;
+        ui::tag(
+            "fix",
+            format!(
+                "{}: attempt {attempt}/{fix} — asking the agent to fix `{cmd}`",
+                s.id
+            ),
+        );
+        let prompt = format!(
+            "The verification command `{cmd}` failed. Its output:\n\n{}\n\nFix the problem so it passes. Do not edit the verification command itself.",
+            out.output
+        );
+        session::refresh_liveness(&env)?;
+        let cur = env.store.get(&s.id)?.unwrap_or_else(|| s.clone());
+        ask_session(&env, &cur, &prompt, Duration::from_secs(300))?;
+        if !session::wait_for(&env, std::slice::from_ref(&s.id))? {
+            bail!("interrupted while waiting for the agent");
+        }
     }
+}
+
+/// Send `text` to the agent once it has gone quiet; resume it if it exited.
+pub fn ask_session(env: &Env, s: &Session, text: &str, limit: Duration) -> Result<()> {
+    if s.status != Status::Running || !env.tmux.pane_exists(&s.pane_id) {
+        session::resume(env, s, Some(text), None)?;
+        return Ok(());
+    }
+    let start = std::time::Instant::now();
+    let mut last = String::new();
+    let mut stable = 0;
+    loop {
+        if INTERRUPTED.load(Ordering::SeqCst) {
+            bail!("interrupted");
+        }
+        let cur = env.store.get(&s.id)?.unwrap_or_else(|| s.clone());
+        if cur.status != Status::Running {
+            session::resume(env, &cur, Some(text), None)?;
+            return Ok(());
+        }
+        let cap = env.tmux.capture_pane(&s.pane_id, 50).unwrap_or_default();
+        if cap == last {
+            stable += 1;
+        } else {
+            stable = 0;
+            last = cap;
+        }
+        if stable >= 3 || cur.waiting {
+            env.tmux.send_text(&s.pane_id, text, true)?;
+            ui::ok(format!("sent to {}", s.id));
+            return Ok(());
+        }
+        if start.elapsed() > limit {
+            bail!(
+                "{}: the agent never went idle; use `gmux send` to interrupt it",
+                s.id
+            );
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
+pub fn ask(query: &str, text: &str, wait: &str) -> Result<()> {
+    install_interrupt_handler();
+    let env = Env::load()?;
+    session::refresh_liveness(&env)?;
+    let s = env.store.resolve(query)?;
+    let limit = Duration::from_secs(crate::util::parse_duration(wait)?);
+    ask_session(&env, &s, text, limit)
+}
+
+pub fn resume(query: &str, prompt: Option<&str>, agent: Option<&str>) -> Result<()> {
+    let env = Env::load()?;
+    session::refresh_liveness(&env)?;
+    let s = env.store.resolve(query)?;
+    session::resume(&env, &s, prompt, agent)?;
+    Ok(())
 }
 
 /// `gmux _supervise <id>` — detached watcher for one session.

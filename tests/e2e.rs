@@ -18,6 +18,7 @@ const SCRIPTS: &[(&str, &str)] = &[
     ("conflict.sh", "#!/bin/sh\necho agent-version > file.txt\ngit add -A && git commit -qm 'agent edit'\n"),
     ("two.sh", "#!/bin/sh\necho 1 > a.txt; git add -A; git commit -qm one\necho 2 > b.txt; git add -A; git commit -qm two\n"),
     ("both.sh", "#!/bin/sh\necho c > committed.txt; git add -A; git commit -qm c\necho u >> file.txt\n"),
+    ("fixer.sh", "#!/bin/sh\nprintf GOOD > agent-output.txt\ngit add -A && git commit -qm fixed\n"),
     ("ask.sh", "#!/bin/sh\necho 'Do you want to proceed? (y/n)'\nsleep 300\n"),
     ("costly.sh", "#!/bin/sh\necho 'Total cost: $9.99'\nsleep 300\n"),
     ("echoer.sh", "#!/bin/sh\nwhile read l; do echo \"got:$l\"; done\n"),
@@ -1180,4 +1181,137 @@ fn verify_gate_passes_when_checks_pass() {
         std::fs::read_to_string(fx.repo.join("agent-output.txt")).unwrap(),
         "GOOD"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Agents: resume, ask, templates, context
+// ---------------------------------------------------------------------------
+
+fn agent_output(s: &Value) -> String {
+    std::fs::read_to_string(PathBuf::from(s["worktree"].as_str().unwrap()).join("agent-output.txt"))
+        .unwrap_or_default()
+}
+
+#[test]
+fn resume_restarts_a_failed_agent_in_the_same_worktree() {
+    let fx = Fx::new();
+    fx.gmux_ok(&["flaky", "x", "-A", &fx.agent("fail.sh")]);
+    let s = fx.wait_status("flaky-", "failed");
+    let id = id_of(&s);
+    let wt = s["worktree"].as_str().unwrap().to_string();
+
+    fx.gmux_ok(&["resume", &id, "second try", "-A", &fx.agent("ok.sh")]);
+    let s2 = fx.wait_status("flaky-", "done");
+    assert_eq!(id_of(&s2), id);
+    assert_eq!(s2["worktree"].as_str().unwrap(), wt);
+    assert_eq!(agent_output(&s2), "second try");
+    assert!(s2["exit_code"] == 0 && s2["reason"].is_null());
+    // The earlier agent's partial work is still there.
+    assert!(PathBuf::from(&wt).join("partial.txt").exists());
+
+    let o = fx.gmux(&["resume", &id]);
+    assert!(
+        o.status.success(),
+        "a finished session can be resumed again"
+    );
+}
+
+#[test]
+fn resume_refuses_while_the_agent_is_running() {
+    let fx = Fx::new();
+    fx.gmux_ok(&["busy", "x", "-A", &fx.agent("sleep.sh")]);
+    let id = id_of(&fx.sessions()[0]);
+    let o = fx.gmux(&["resume", &id]);
+    assert!(!o.status.success());
+    assert!(err(&o).contains("still running"), "{}", err(&o));
+}
+
+#[test]
+fn ask_types_into_an_idle_agent_and_resumes_an_exited_one() {
+    let fx = Fx::new();
+    fx.gmux_ok(&["chat", "x", "-A", &fx.agent("echoer.sh")]);
+    let id = id_of(&fx.sessions()[0]);
+    fx.gmux_ok(&["ask", &id, "hello there"]);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if fx.gmux_ok(&["log", &id]).contains("got:hello there") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "agent never saw the text");
+        std::thread::sleep(Duration::from_millis(250));
+    }
+
+    // An exited agent is resumed with the text as its new prompt.
+    fx.gmux_ok(&["kill", &id, "--yes"]);
+    fx.gmux_ok(&["done", "x", "-A", &fx.agent("ok.sh")]);
+    let s = fx.wait_status("done-", "done");
+    fx.gmux_ok(&["ask", &id_of(&s), "next job"]);
+    let s = fx.wait_status("done-", "done");
+    assert_eq!(agent_output(&s), "next job");
+}
+
+#[test]
+fn templates_and_context_shape_the_prompt() {
+    let fx = Fx::new();
+    std::fs::create_dir_all(fx.repo.join(".gmux/prompts")).unwrap();
+    std::fs::write(
+        fx.repo.join(".gmux/prompts/bugfix.md"),
+        "Fix issue {{issue}} in {{area}}.\n",
+    )
+    .unwrap();
+    fx.write_repo_config(r#"{"context": "RULES: be careful."}"#);
+
+    let o = fx.gmux(&[
+        "t1",
+        "-t",
+        "bugfix",
+        "--var",
+        "issue=7",
+        "-A",
+        &fx.agent("ok.sh"),
+    ]);
+    assert!(!o.status.success(), "missing variable must be an error");
+    assert!(err(&o).contains("area"), "{}", err(&o));
+
+    fx.gmux_ok(&[
+        "t2",
+        "-t",
+        "bugfix",
+        "--var",
+        "issue=7",
+        "--var",
+        "area=auth",
+        "-A",
+        &fx.agent("ok.sh"),
+    ]);
+    let s = fx.wait_status("t2-", "done");
+    assert_eq!(
+        agent_output(&s),
+        "RULES: be careful.\n\nFix issue 7 in auth."
+    );
+    assert!(fx.gmux_ok(&["prompts"]).contains("bugfix"));
+}
+
+#[test]
+fn agents_lists_presets() {
+    let fx = Fx::new();
+    let t = fx.gmux_ok(&["agents"]);
+    assert!(t.contains("claude") && t.contains("aider"), "{t}");
+}
+
+#[test]
+fn verify_fix_loop_hands_failures_to_the_agent() {
+    let fx = Fx::new();
+    fx.write_repo_config(&format!(
+        r#"{{"verify": ["grep -q GOOD agent-output.txt"], "resume": {{"ok.sh": "{}"}}}}"#,
+        fx.agent("fixer.sh")
+    ));
+    fx.gmux_ok(&["loop", "BAD", "-A", &fx.agent("ok.sh")]);
+    let s = fx.wait_status("loop-", "done");
+    assert_eq!(agent_output(&s), "BAD");
+    let o = fx.gmux(&["verify", &id_of(&s), "--fix", "2"]);
+    assert!(o.status.success(), "{}{}", out(&o), err(&o));
+    let s = fx.wait_status("loop-", "done");
+    assert_eq!(agent_output(&s), "GOOD");
+    assert_eq!(s["verified"], true);
 }

@@ -6,6 +6,7 @@ pub mod config;
 pub mod git;
 pub mod hooks;
 pub mod notify;
+pub mod prompts;
 pub mod provision;
 pub mod session;
 pub mod store;

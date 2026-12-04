@@ -59,6 +59,12 @@ pub struct LaunchArgs {
     /// Skip copying config files and running setup commands
     #[arg(long)]
     pub no_provision: bool,
+    /// Build the prompt from a template (.gmux/prompts/<NAME>.md)
+    #[arg(short = 't', long, value_name = "NAME")]
+    pub template: Option<String>,
+    /// Template variable, repeatable: --var issue=123
+    #[arg(long = "var", value_name = "KEY=VALUE")]
+    pub vars: Vec<String>,
     /// Stop agents that run longer than this (e.g. 30m, 2h)
     #[arg(long, value_name = "DURATION")]
     pub timeout: Option<String>,
@@ -213,7 +219,34 @@ pub enum Command {
         version: Option<String>,
     },
     /// Run the configured verify commands in a session's worktree
-    Verify { session: String },
+    Verify {
+        session: String,
+        /// On failure, hand the output to the agent and retry up to N times
+        #[arg(long, value_name = "N", default_value_t = 0)]
+        fix: u32,
+    },
+    /// Start a finished/failed agent again in its existing worktree
+    Resume {
+        session: String,
+        /// What to tell the agent (default: continue where it left off)
+        prompt: Option<String>,
+        /// Use this agent (preset or command) instead of the recorded one
+        #[arg(short = 'A', long)]
+        agent: Option<String>,
+    },
+    /// Send a follow-up prompt once the agent is idle (resumes it if it exited)
+    Ask {
+        session: String,
+        #[arg(allow_hyphen_values = true)]
+        text: String,
+        /// Give up waiting for the agent to go idle after this long
+        #[arg(long, default_value = "5m")]
+        wait: String,
+    },
+    /// List prompt templates
+    Prompts,
+    /// List agent presets and whether they are installed
+    Agents,
     /// Supervise running agents in the foreground (waiting, timeouts, budgets)
     Watch {
         /// Do one pass and exit

@@ -32,7 +32,22 @@ pub fn run(a: LaunchArgs) -> Result<()> {
         .session
         .clone()
         .ok_or_else(|| anyhow!("missing session name"))?;
-    let prompt = read_prompt(a.prompt.clone(), a.prompt_file.clone())?;
+    let prompt = match &a.template {
+        Some(t) => {
+            let cwd = std::env::current_dir()?;
+            let root = crate::git::main_root(&cwd).ok();
+            let body = crate::prompts::load(root.as_deref(), t)?;
+            let vars = crate::prompts::parse_vars(&a.vars)?;
+            let mut p = crate::prompts::render(&body, &vars)?;
+            if a.prompt.is_some() || a.prompt_file.is_some() {
+                let extra = read_prompt(a.prompt.clone(), a.prompt_file.clone())?;
+                p.push_str("\n\n");
+                p.push_str(&extra);
+            }
+            p
+        }
+        None => read_prompt(a.prompt.clone(), a.prompt_file.clone())?,
+    };
     let wait = a.wait || a.auto_merge;
     if wait {
         install_interrupt_handler();
