@@ -38,6 +38,11 @@ config.rs         layered JSON config, agent resolution, agent_script()
 hooks.rs          lifecycle hooks (context via env vars, 30 s timeout)
 provision.rs      copy .env etc. into worktrees, run setup commands
 ui.rs / util.rs   output, prompts, process helpers, name validation
+supervise.rs      detached per-session watcher: waiting, timeout, budget, checkpoints
+verify.rs notify.rs secrets.rs sandbox.rs prompts.rs   gates, notifications, launchers
+mcp.rs tui.rs     MCP server and ratatui dashboard (both drive the CLI via argv)
+commands/         + orch (batch/race/overlap), land (review/issue), history (undo),
+                  gc, flow (tile/jump/restore), records, init
 ```
 
 ### Session lifecycle
@@ -74,6 +79,16 @@ ui.rs / util.rs   output, prompts, process helpers, name validation
 
 `GMUX_HOME` (state dir, default `~/.gmux`), `GMUX_TMUX_SOCKET` (private tmux server, `tmux -L`),
 `NO_COLOR`. Inside panes: `GMUX_PROMPT`, `GMUX_BIN`, `GMUX_SESSION_ID`.
+
+### Added invariants
+
+- The queue (`Status::Queued`) is advanced by `session::dispatch_queue`, called from `record_exit`,
+  `refresh_liveness`, `finish`, launch, `wait_for` and `watch`. Claims happen inside `Store::modify`.
+- Never call `Store::history()`/`sessions()` from inside a `modify` closure (same-process flock deadlock).
+- A pipeline stage (`then`) respawns the pane; that call must be the last thing `_exit` does.
+- Checkpoints use a temporary `GIT_INDEX_FILE`; they must never touch the branch, index or worktree.
+- Tests set `GMUX_NO_SUPERVISE` / `GMUX_NO_NOTIFY`; supervision tests remove the former on purpose.
+- After editing, check that a `str.replace`-style edit really applied (rustfmt can reflow the target text).
 
 ## Adding a command
 

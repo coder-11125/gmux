@@ -102,6 +102,47 @@ Works on the current repo, or on a session's worktree with `-s <session>`.
 | `pr [--title T] [--draft]` | Opens a PR with `gh` |
 | `prune-branches [-n]` | Deletes merged `gmux-*` branches that no session uses |
 
+## More commands
+
+| Area | Commands |
+|---|---|
+| **Supervise** | `watch [--once]` · `verify <s> [--fix N]` · `ask <s> <text>` · `resume <s> [prompt] [-A agent]` · `restore [--all]` · launch with `--timeout 30m`, `--max-cost 5` |
+| **Orchestrate** | `--max-parallel N` · `--needs <s>` · `--then 'agent::prompt'` · `-A a -A b` (race) + `compare` / `pick [--best]` · `batch tasks.toml` · `overlap` · `-t template --var k=v` |
+| **Review & land** | `review <s>` (`--list`, `--reject path`) · `finish --pr [--draft]` · `finish --paths a b` · `finish --rebase` · `issue <N>` · `review-pr <N>` · `scan <s>` |
+| **Safety** | `--sandbox` · `checkpoint` / `checkpoints` / `undo <s> [N]` · `gc [--prune]` · `provenance [rev]` |
+| **Navigate** | `ui` (dashboard) · `tile` · `jump` · `path` · `open` · `shell-init` · `prompt` · `remote <host> …` |
+| **Records** | `history [term]` · `report <s>` · `replay <id>` · `stats` · `export` |
+| **Setup** | `init` · `agents` · `prompts` · `config schema` · `man [--dir D]` · `mcp` |
+| **git extras** | `git bisect` · `git revert` · `git cherry-pick` · `git fixup [--squash]` |
+
+A session named like a subcommand (`ask`, `list`, …) must be launched with `gmux run <name> <prompt>`.
+
+### What the supervisor does
+
+`gmux` starts a small detached supervisor per session (`gmux _supervise`; disable with
+`"supervise": false`). Exit detection never depends on it. It adds: *waiting for you* detection
+(prompt patterns on stable output, or `idle_minutes`), `--timeout`, `--max-cost` (via `cost_pattern`),
+lost-pane detection, notifications (desktop, `ntfy`, webhook) and periodic **checkpoints**
+(hidden `refs/gmux/ckpt/*` commits; `gmux undo` rewinds to one — including commits made since).
+
+### Verify gate, secrets, provenance
+
+`"verify": ["cargo test"]` must pass before any merge/PR (`--no-verify` skips; `verify --fix N` hands failures
+back to the agent). Changes are scanned for secrets (`secret_scan`, `--allow-secrets`). Merged commits get
+`refs/notes/gmux` notes (`gmux provenance`) and auto-commits carry `Gmux-Session` trailers.
+
+### Isolation
+
+`--sandbox` confines writes to the worktree and `.git` (macOS Seatbelt, Linux bubblewrap, or Docker;
+`sandbox.network=false` also blocks the network). `provision.share` clones/symlinks gitignored dirs
+(`node_modules`, `target`) instead of reinstalling. `port_base` gives each session `GMUX_PORT`.
+`sparse` / `--sparse dir` keeps monorepo worktrees small; submodules are initialised automatically.
+
+### Not included
+
+Windows (tmux is the premise). tmux control mode: the pane wrapper plus the supervisor already cover
+exit and lost-pane detection, so it would add complexity without new capability.
+
 ## Configuration
 
 Layers, later overriding earlier (objects merge key by key; arrays and scalars
