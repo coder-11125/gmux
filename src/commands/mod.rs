@@ -84,6 +84,9 @@ pub fn run(cli: Cli) -> Result<()> {
             force,
             version,
         }) => update::run(check, force, version),
+        Some(Command::Verify { session }) => sessions::verify(&session),
+        Some(Command::Watch { once }) => sessions::watch(once),
+        Some(Command::Supervise { id }) => sessions::supervise(&id),
         Some(Command::Exit { id, code }) => sessions::record_exit(&id, code),
     }
 }

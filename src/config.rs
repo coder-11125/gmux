@@ -89,6 +89,47 @@ impl Default for Provision {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
+pub struct Notify {
+    /// Native desktop notification (osascript / notify-send).
+    pub desktop: bool,
+    /// ntfy topic URL, e.g. `https://ntfy.sh/my-topic`.
+    pub ntfy: Option<String>,
+    /// Slack/Discord-compatible incoming webhook URL.
+    pub webhook: Option<String>,
+    /// Events that notify: done, failed, waiting, lost, timeout, budget.
+    pub on: Vec<String>,
+}
+
+impl Default for Notify {
+    fn default() -> Self {
+        Notify {
+            desktop: true,
+            ntfy: None,
+            webhook: None,
+            on: ["done", "failed", "waiting", "lost", "timeout", "budget"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+        }
+    }
+}
+
+pub fn default_waiting_patterns() -> Vec<String> {
+    [
+        r"(?i)\(y/n\)",
+        r"(?i)\[y/n\]",
+        r"(?i)do you want to (proceed|continue|make this edit|allow)",
+        r"(?i)press enter to continue",
+        r"(?i)waiting for (your )?(input|approval|confirmation)",
+        r"(?i)allow this (command|action|tool)",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
 pub struct Config {
     /// Agent used when `-A` is not given (`agent` in `.gmuxrc`).
     #[serde(alias = "agent")]
@@ -111,6 +152,23 @@ pub struct Config {
     pub keys: Vec<KeyBinding>,
     pub hooks: Vec<HookSpec>,
     pub provision: Provision,
+    /// Kill agents that run longer than this ("30m", "2h").
+    pub timeout: Option<String>,
+    /// Shell commands that must all succeed before a merge (run in the worktree).
+    pub verify: Vec<String>,
+    pub notify: Notify,
+    /// Regexes matched against the tail of a pane to detect "needs the human".
+    pub waiting_patterns: Vec<String>,
+    /// Also mark an agent as waiting after this many idle minutes.
+    pub idle_minutes: Option<u32>,
+    /// Run a background supervisor per session (waiting/timeout/cost/checkpoints).
+    pub supervise: bool,
+    /// Regex with one capture group that extracts USD cost from agent output.
+    pub cost_pattern: Option<String>,
+    /// Kill an agent whose cost exceeds this many USD.
+    pub max_cost: Option<f64>,
+    /// At most this many agents run at once; the rest are queued.
+    pub max_parallel: Option<usize>,
 }
 
 impl Default for Config {
@@ -128,6 +186,15 @@ impl Default for Config {
             keys: Vec::new(),
             hooks: Vec::new(),
             provision: Provision::default(),
+            timeout: None,
+            verify: Vec::new(),
+            notify: Notify::default(),
+            waiting_patterns: default_waiting_patterns(),
+            idle_minutes: None,
+            supervise: true,
+            cost_pattern: None,
+            max_cost: None,
+            max_parallel: None,
         }
     }
 }

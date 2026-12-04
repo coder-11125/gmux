@@ -59,6 +59,12 @@ pub struct LaunchArgs {
     /// Skip copying config files and running setup commands
     #[arg(long)]
     pub no_provision: bool,
+    /// Stop agents that run longer than this (e.g. 30m, 2h)
+    #[arg(long, value_name = "DURATION")]
+    pub timeout: Option<String>,
+    /// Stop agents whose reported cost exceeds this many USD (needs cost_pattern)
+    #[arg(long, value_name = "USD")]
+    pub max_cost: Option<f64>,
 }
 
 #[derive(Subcommand, Debug)]
@@ -206,6 +212,17 @@ pub enum Command {
         #[arg(long)]
         version: Option<String>,
     },
+    /// Run the configured verify commands in a session's worktree
+    Verify { session: String },
+    /// Supervise running agents in the foreground (waiting, timeouts, budgets)
+    Watch {
+        /// Do one pass and exit
+        #[arg(long)]
+        once: bool,
+    },
+    /// Internal: detached supervisor for one session
+    #[command(name = "_supervise", hide = true)]
+    Supervise { id: String },
     /// Internal: called by the agent wrapper when an agent exits
     #[command(name = "_exit", hide = true)]
     Exit { id: String, code: i32 },
@@ -240,6 +257,9 @@ pub struct FinishArgs {
     /// Fail instead of auto-committing uncommitted work
     #[arg(long)]
     pub no_commit: bool,
+    /// Skip the configured verify commands
+    #[arg(long)]
+    pub no_verify: bool,
     /// Always create a merge commit
     #[arg(long)]
     pub no_ff: bool,

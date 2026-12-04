@@ -18,6 +18,8 @@ const SCRIPTS: &[(&str, &str)] = &[
     ("conflict.sh", "#!/bin/sh\necho agent-version > file.txt\ngit add -A && git commit -qm 'agent edit'\n"),
     ("two.sh", "#!/bin/sh\necho 1 > a.txt; git add -A; git commit -qm one\necho 2 > b.txt; git add -A; git commit -qm two\n"),
     ("both.sh", "#!/bin/sh\necho c > committed.txt; git add -A; git commit -qm c\necho u >> file.txt\n"),
+    ("ask.sh", "#!/bin/sh\necho 'Do you want to proceed? (y/n)'\nsleep 300\n"),
+    ("costly.sh", "#!/bin/sh\necho 'Total cost: $9.99'\nsleep 300\n"),
     ("echoer.sh", "#!/bin/sh\nwhile read l; do echo \"got:$l\"; done\n"),
 ];
 
@@ -150,6 +152,8 @@ impl Fx {
             .env("HOME", &self.home)
             .env("GMUX_TMUX_SOCKET", &self.socket)
             .env("NO_COLOR", "1")
+            .env("GMUX_NO_NOTIFY", "1")
+            .env("GMUX_NO_SUPERVISE", "1")
             .env("SHELL", "/bin/sh")
             .env("GIT_AUTHOR_NAME", "t")
             .env("GIT_AUTHOR_EMAIL", "t@t")
@@ -1060,4 +1064,120 @@ fn state_file_from_the_old_version_is_preserved_not_destroyed() {
         })
         .collect();
     assert_eq!(kept.len(), 1);
+}
+
+// ---------------------------------------------------------------------------
+// Supervision: waiting detection, timeouts, budgets, verify gate
+// ---------------------------------------------------------------------------
+
+impl Fx {
+    /// Launch with the background supervisor enabled.
+    fn gmux_supervised(&self, args: &[&str]) -> Output {
+        self.cmd_in(&self.repo)
+            .env_remove("GMUX_NO_SUPERVISE")
+            .args(args)
+            .output()
+            .unwrap()
+    }
+
+    fn write_repo_config(&self, json: &str) {
+        std::fs::create_dir_all(self.repo.join(".gmux")).unwrap();
+        std::fs::write(self.repo.join(".gmux/config.json"), json).unwrap();
+    }
+
+    fn wait_field(&self, id_prefix: &str, field: &str, want: Value) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(90);
+        loop {
+            if let Some(s) = self
+                .sessions()
+                .into_iter()
+                .find(|s| s["id"].as_str().unwrap().starts_with(id_prefix))
+            {
+                if s[field] == want {
+                    return s;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {id_prefix}.{field} == {want}: {:?}",
+                self.sessions()
+            );
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    }
+}
+
+#[test]
+fn supervisor_flags_an_agent_that_is_waiting_for_you() {
+    let fx = Fx::new();
+    let o = fx.gmux_supervised(&["ask", "go", "-A", &fx.agent("ask.sh")]);
+    assert!(o.status.success(), "{}", err(&o));
+    let s = fx.wait_field("ask-", "waiting", Value::Bool(true));
+    assert_eq!(s["status"], "running");
+    let table = fx.gmux_ok(&["list"]);
+    assert!(table.contains("waiting"), "{table}");
+}
+
+#[test]
+fn supervisor_enforces_timeouts() {
+    let fx = Fx::new();
+    let o = fx.gmux_supervised(&["slow", "go", "-A", &fx.agent("sleep.sh"), "--timeout", "3s"]);
+    assert!(o.status.success(), "{}", err(&o));
+    let s = fx.wait_status("slow-", "failed");
+    assert_eq!(s["reason"], "timeout");
+}
+
+#[test]
+fn supervisor_enforces_cost_budget() {
+    let fx = Fx::new();
+    fx.write_repo_config(r#"{"cost_pattern": "Total cost: \\$([0-9.]+)"}"#);
+    let o = fx.gmux_supervised(&[
+        "pricey",
+        "go",
+        "-A",
+        &fx.agent("costly.sh"),
+        "--max-cost",
+        "1",
+    ]);
+    assert!(o.status.success(), "{}", err(&o));
+    let s = fx.wait_status("pricey-", "failed");
+    assert_eq!(s["reason"], "budget");
+    assert_eq!(s["cost_usd"], 9.99);
+}
+
+#[test]
+fn verify_gate_blocks_merge_until_checks_pass() {
+    let fx = Fx::new();
+    fx.write_repo_config(
+        r#"{"verify": ["test -f agent-output.txt && grep -q GOOD agent-output.txt"]}"#,
+    );
+    fx.gmux_ok(&["gate", "BAD", "-A", &fx.agent("ok.sh")]);
+    let s = fx.wait_status("gate-", "done");
+    let id = id_of(&s);
+
+    let o = fx.gmux(&["finish", &id, "--merge"]);
+    assert!(!o.status.success());
+    assert!(err(&o).contains("verification failed"), "{}", err(&o));
+    assert!(fx.sessions().iter().any(|x| id_of(x) == id), "session kept");
+    assert!(!fx.repo.join("agent-output.txt").exists());
+    let o = fx.gmux(&["verify", &id]);
+    assert!(!o.status.success());
+
+    // --no-verify is the explicit escape hatch.
+    fx.gmux_ok(&["finish", &id, "--merge", "--no-verify"]);
+    assert!(fx.repo.join("agent-output.txt").exists());
+}
+
+#[test]
+fn verify_gate_passes_when_checks_pass() {
+    let fx = Fx::new();
+    fx.write_repo_config(r#"{"verify": ["grep -q GOOD agent-output.txt"]}"#);
+    fx.gmux_ok(&["gate2", "GOOD", "-A", &fx.agent("ok.sh")]);
+    let s = fx.wait_status("gate2-", "done");
+    fx.gmux_ok(&["verify", &id_of(&s)]);
+    fx.gmux_ok(&["finish", &id_of(&s), "--merge"]);
+    assert_eq!(
+        std::fs::read_to_string(fx.repo.join("agent-output.txt")).unwrap(),
+        "GOOD"
+    );
 }

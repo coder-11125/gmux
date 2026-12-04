@@ -46,6 +46,12 @@ pub fn run(a: LaunchArgs) -> Result<()> {
         panes: a.panes,
         base: a.base.clone(),
         no_provision: a.no_provision,
+        timeout: a
+            .timeout
+            .as_deref()
+            .map(crate::util::parse_duration)
+            .transpose()?,
+        max_cost: a.max_cost,
     };
     let sessions = session::launch(&env, &opts)?;
     ui::ok(format!(

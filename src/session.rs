@@ -12,11 +12,14 @@
 use crate::config::{agent_script, Config};
 use crate::git;
 use crate::hooks::{self, Context as HookCtx};
+use crate::notify;
 use crate::provision;
 use crate::store::{Session, Status, Store};
+use crate::supervise;
 use crate::tmux::{self, Tmux};
 use crate::ui;
 use crate::util::{self, canon, validate_name, INTERRUPTED};
+use crate::verify;
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::Utc;
 use std::path::PathBuf;
@@ -57,6 +60,10 @@ pub struct LaunchOpts {
     pub panes: bool,
     pub base: Option<String>,
     pub no_provision: bool,
+    /// Seconds before the agent is stopped (overrides config).
+    pub timeout: Option<u64>,
+    /// USD budget before the agent is stopped (overrides config).
+    pub max_cost: Option<f64>,
 }
 
 pub fn check_tmux() -> Result<()> {
@@ -108,6 +115,15 @@ pub fn launch(env: &Env, opts: &LaunchOpts) -> Result<Vec<Session>> {
         }
     };
 
+    let timeout = match opts.timeout {
+        Some(t) => Some(t),
+        None => env
+            .cfg
+            .timeout
+            .as_deref()
+            .map(util::parse_duration)
+            .transpose()?,
+    };
     let wt_base = env.cfg.worktree_base(&repo_root);
     let now = Utc::now();
     let mut sessions: Vec<Session> = Vec::new();
@@ -138,15 +154,13 @@ pub fn launch(env: &Env, opts: &LaunchOpts) -> Result<Vec<Session>> {
                 repo_root: repo_root.clone(),
                 worktree: worktree.clone(),
                 tmux_session: tmux_session.clone(),
-                window_id: String::new(),
-                pane_id: String::new(),
                 agent: agent.clone(),
                 prompt: opts.prompt.clone(),
-                status: Status::Running,
-                exit_code: None,
                 created_at: now,
                 updated_at: now,
-                finished_at: None,
+                timeout_secs: timeout,
+                max_cost: opts.max_cost.or(env.cfg.max_cost),
+                ..Session::default()
             };
             // Record before launching so an instantly-exiting agent can find it.
             env.store.insert(rec.clone())?;
@@ -210,7 +224,7 @@ fn pane_env(env: &Env, s: &Session) -> Result<Vec<(String, String)>> {
 
 fn pane_argv(agent: &str) -> Vec<String> {
     let script = format!(
-        "{}; code=$?; \"$GMUX_BIN\" _exit \"$GMUX_SESSION_ID\" \"$code\" >/dev/null 2>&1; exec \"${{SHELL:-sh}}\"",
+        "trap : INT; {}; code=$?; \"$GMUX_BIN\" _exit \"$GMUX_SESSION_ID\" \"$code\" >/dev/null 2>&1; exec \"${{SHELL:-sh}}\"",
         agent_script(agent)
     );
     vec!["sh".into(), "-c".into(), script, "gmux-agent".into()]
@@ -258,7 +272,9 @@ fn start_agents(env: &Env, sessions: &mut [Session], opts: &LaunchOpts) -> Resul
         *slot = env.store.update(&slot.id, |r| {
             r.window_id = window_id.clone();
             r.pane_id = pane_id.clone();
+            r.started_at = Some(Utc::now());
         })?;
+        supervise::spawn(env, &slot.id);
     }
     if opts.panes && total > 1 {
         if let Some((w, _)) = &first_pane {
@@ -298,6 +314,12 @@ pub fn record_exit(env: &Env, id: &str, code: i32) -> Result<()> {
         let mut ctx = HookCtx::for_session(&s);
         ctx.extra.push(("EXIT_CODE".into(), code.to_string()));
         hooks::fire(&cfg, "session-end", &ctx);
+        let event = match (&s.reason, s.status) {
+            (Some(r), _) => r.as_str(),
+            (None, Status::Done) => "done",
+            _ => "failed",
+        };
+        notify::notify(&cfg, event, &s);
     }
     Ok(())
 }
@@ -333,7 +355,7 @@ pub fn wait_for(env: &Env, ids: &[String]) -> Result<bool> {
         let mut pending = 0;
         for id in ids {
             match all.iter().find(|s| &s.id == id) {
-                Some(s) if s.status == Status::Running => pending += 1,
+                Some(s) if matches!(s.status, Status::Running | Status::Queued) => pending += 1,
                 Some(s) => {
                     if !reported.contains(id) {
                         reported.push(id.clone());
@@ -385,6 +407,8 @@ pub struct FinishOpts {
     pub yes: bool,
     /// Commit uncommitted work before merging (default true).
     pub commit: bool,
+    /// Run the configured verify commands before merging (default true).
+    pub verify: bool,
     pub no_ff: bool,
     pub message: Option<String>,
 }
@@ -396,6 +420,7 @@ impl Default for FinishOpts {
             force: false,
             yes: false,
             commit: true,
+            verify: true,
             no_ff: false,
             message: None,
         }
@@ -568,6 +593,21 @@ fn merge_session(env: &Env, s: &Session, squash: bool, opts: &FinishOpts) -> Res
         env.store.append_history(s, "empty").ok();
         teardown(env, s)?;
         return Ok(());
+    }
+
+    // 1b. The verify gate: nothing merges unless the checks pass.
+    if opts.verify && !cfg.verify.is_empty() {
+        let out = verify::run(&cfg, s)?;
+        env.store.update(&s.id, |r| r.verified = Some(out.ok)).ok();
+        if !out.ok {
+            bail!(
+                "{}: verification failed ({}); not merging. Output:\n{}\n(fix it, or merge anyway with --no-verify)",
+                s.id,
+                out.failed_cmd.unwrap_or_default(),
+                out.output
+            );
+        }
+        ui::tag("verify", format!("{} passed", s.id));
     }
 
     // 2. Find where the base branch is checked out; refuse to guess.

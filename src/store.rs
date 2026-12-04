@@ -29,6 +29,9 @@ pub enum Status {
     Failed,
     /// The tmux pane vanished before the agent reported an exit.
     Lost,
+    /// Created (worktree exists) but the agent has not started yet: waiting
+    /// for a free slot (`max_parallel`) or for the sessions it `needs`.
+    Queued,
 }
 
 impl Status {
@@ -38,6 +41,7 @@ impl Status {
             Status::Done => "done",
             Status::Failed => "failed",
             Status::Lost => "lost",
+            Status::Queued => "queued",
         }
     }
 }
@@ -63,6 +67,87 @@ pub struct Session {
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub finished_at: Option<DateTime<Utc>>,
+    /// When the agent process was actually started (differs from `created_at` when queued).
+    #[serde(default)]
+    pub started_at: Option<DateTime<Utc>>,
+    /// The agent looks like it is waiting for the human (prompt or idle).
+    #[serde(default)]
+    pub waiting: bool,
+    /// Hash of the last pane capture, for idle detection.
+    #[serde(default)]
+    pub last_hash: u64,
+    #[serde(default)]
+    pub last_activity: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub cost_usd: Option<f64>,
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+    #[serde(default)]
+    pub max_cost: Option<f64>,
+    /// Result of the last `verify` run.
+    #[serde(default)]
+    pub verified: Option<bool>,
+    /// Session ids that must be `done` before this one starts.
+    #[serde(default)]
+    pub needs: Vec<String>,
+    /// Agent commands to run in the same worktree after this one succeeds.
+    #[serde(default)]
+    pub then: Vec<String>,
+    /// Pipeline stage that is currently running (0 = the first agent).
+    #[serde(default)]
+    pub stage: usize,
+    /// Dev-server port reserved for this session.
+    #[serde(default)]
+    pub port: Option<u16>,
+    /// Use the sandbox profile when starting the agent.
+    #[serde(default)]
+    pub sandbox: bool,
+    /// Why the session ended abnormally ("timeout", "budget").
+    #[serde(default)]
+    pub reason: Option<String>,
+    /// Group label shared by best-of-N launches.
+    #[serde(default)]
+    pub group: Option<String>,
+}
+
+impl Default for Session {
+    fn default() -> Self {
+        let now = Utc::now();
+        Session {
+            id: String::new(),
+            name: String::new(),
+            branch: String::new(),
+            base_branch: String::new(),
+            base_commit: String::new(),
+            repo_root: PathBuf::new(),
+            worktree: PathBuf::new(),
+            tmux_session: String::new(),
+            window_id: String::new(),
+            pane_id: String::new(),
+            agent: String::new(),
+            prompt: String::new(),
+            status: Status::Running,
+            exit_code: None,
+            created_at: now,
+            updated_at: now,
+            finished_at: None,
+            started_at: None,
+            waiting: false,
+            last_hash: 0,
+            last_activity: None,
+            cost_usd: None,
+            timeout_secs: None,
+            max_cost: None,
+            verified: None,
+            needs: Vec::new(),
+            then: Vec::new(),
+            stage: 0,
+            port: None,
+            sandbox: false,
+            reason: None,
+            group: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -309,7 +394,6 @@ pub fn pick_group(all: &[Session], query: &str) -> Result<Vec<Session>> {
 
 #[cfg(test)]
 pub fn sample(id: &str, name: &str) -> Session {
-    let now = Utc::now();
     Session {
         id: id.into(),
         name: name.into(),
@@ -323,11 +407,7 @@ pub fn sample(id: &str, name: &str) -> Session {
         pane_id: "%1".into(),
         agent: "echo".into(),
         prompt: "p".into(),
-        status: Status::Running,
-        exit_code: None,
-        created_at: now,
-        updated_at: now,
-        finished_at: None,
+        ..Session::default()
     }
 }
 

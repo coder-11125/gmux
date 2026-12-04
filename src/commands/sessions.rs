@@ -41,6 +41,7 @@ pub fn status_color(s: Status) -> Color {
         Status::Done => Color::Blue,
         Status::Failed => Color::Red,
         Status::Lost => Color::Yellow,
+        Status::Queued => Color::Dim,
     }
 }
 
@@ -67,7 +68,11 @@ fn render_list(rows: &[Row], verbose: bool) -> String {
         .map(|r| {
             let s = &r.s;
             let status = match (s.status, s.exit_code) {
-                (Status::Failed, Some(c)) => format!("failed({c})"),
+                (Status::Failed, Some(c)) => match &s.reason {
+                    Some(r) => format!("{r}({c})"),
+                    None => format!("failed({c})"),
+                },
+                (Status::Running, _) if s.waiting => "waiting".to_string(),
                 (st, _) => st.label().to_string(),
             };
             let work = match (r.commits, r.dirty) {
@@ -80,7 +85,14 @@ fn render_list(rows: &[Row], verbose: bool) -> String {
             };
             let mut cells = vec![
                 Cell::plain(s.id.clone()),
-                Cell::colored(status, status_color(s.status)),
+                Cell::colored(
+                    status,
+                    if s.waiting && s.status == Status::Running {
+                        Color::Yellow
+                    } else {
+                        status_color(s.status)
+                    },
+                ),
                 Cell::plain(agent_label(&s.agent)),
                 Cell::plain(s.branch.clone()),
                 Cell::plain(ui::ago(s.created_at)),
@@ -152,6 +164,18 @@ pub fn status(query: &str) -> Result<()> {
     );
     if let Some(c) = s.exit_code {
         kv("exit code", c.to_string());
+    }
+    if s.waiting && s.status == Status::Running {
+        kv("waiting", "the agent looks like it needs you".into());
+    }
+    if let Some(r) = &s.reason {
+        kv("stopped", r.clone());
+    }
+    if let Some(c) = s.cost_usd {
+        kv("cost", format!("${c:.2}"));
+    }
+    if let Some(v) = s.verified {
+        kv("verify", if v { "passed" } else { "FAILED" }.to_string());
     }
     kv("agent", s.agent.clone());
     kv(
@@ -341,6 +365,7 @@ pub fn finish(a: FinishArgs) -> Result<()> {
         force: a.force,
         yes: a.yes,
         commit: !a.no_commit,
+        verify: !a.no_verify,
         no_ff: a.no_ff,
         message: a.message.clone(),
     };
@@ -459,6 +484,42 @@ pub fn log(query: &str, follow: bool, lines: u32) -> Result<()> {
             std::thread::sleep(Duration::from_millis(100));
         }
     }
+}
+
+/// `gmux verify <session>` — run the configured verify commands now.
+pub fn verify(query: &str) -> Result<()> {
+    let env = Env::load()?;
+    let s = env.store.resolve(query)?;
+    let cfg = env.cfg_for(&s);
+    if cfg.verify.is_empty() {
+        bail!("no \"verify\" commands are configured (add them to .gmux/config.json)");
+    }
+    let out = crate::verify::run(&cfg, &s)?;
+    env.store.update(&s.id, |r| r.verified = Some(out.ok))?;
+    if out.ok {
+        ui::ok(format!("{} passed verification", s.id));
+        Ok(())
+    } else {
+        println!("{}", out.output);
+        bail!(
+            "{}: verification failed at `{}`",
+            s.id,
+            out.failed_cmd.unwrap_or_default()
+        )
+    }
+}
+
+/// `gmux _supervise <id>` — detached watcher for one session.
+pub fn supervise(id: &str) -> Result<()> {
+    let env = Env::load()?;
+    crate::supervise::run_supervisor(&env, id)
+}
+
+/// `gmux watch` — supervise every running session in the foreground.
+pub fn watch(once: bool) -> Result<()> {
+    install_interrupt_handler();
+    let env = Env::load()?;
+    crate::supervise::watch(&env, once)
 }
 
 /// `gmux _exit <id> <code>` — invoked by the agent wrapper.

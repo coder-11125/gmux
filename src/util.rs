@@ -111,25 +111,39 @@ pub fn sh_with_timeout(
     for (k, v) in env {
         cmd.env(k, v);
     }
+    // Output goes to a temp file, not a pipe: a chatty command would otherwise
+    // fill the pipe buffer and block forever while we wait for it to exit.
+    let out_path = std::env::temp_dir().join(format!(
+        "gmux-sh-{}-{}.out",
+        std::process::id(),
+        random_hex8()
+    ));
+    let out_file = std::fs::File::create(&out_path).context("cannot create output capture")?;
     cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stdout(Stdio::from(out_file.try_clone()?))
+        .stderr(Stdio::from(out_file));
     let mut child = cmd.spawn().context("failed to spawn sh")?;
     let start = Instant::now();
-    loop {
-        if let Some(status) = child.try_wait()? {
-            let out = child.wait_with_output()?;
-            let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
-            text.push_str(&String::from_utf8_lossy(&out.stderr));
-            return Ok((status.code().unwrap_or(128), text));
+    let result = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let text = std::fs::read(&out_path)
+                    .map(|b| String::from_utf8_lossy(&b).into_owned())
+                    .unwrap_or_default();
+                break Ok((status.code().unwrap_or(128), text));
+            }
+            Ok(None) => {}
+            Err(e) => break Err(anyhow!(e)),
         }
         if start.elapsed() > timeout {
             let _ = child.kill();
             let _ = child.wait();
-            return Err(anyhow!("timed out after {}s", timeout.as_secs()));
+            break Err(anyhow!("timed out after {}s", timeout.as_secs()));
         }
         std::thread::sleep(Duration::from_millis(25));
-    }
+    };
+    let _ = std::fs::remove_file(&out_path);
+    result
 }
 
 /// Locate an executable on `PATH` (or verify an explicit path).
@@ -182,6 +196,24 @@ pub fn sh_quote(s: &str) -> String {
 }
 
 /// Expand a leading `~` to the user's home directory.
+/// Parse "90", "90s", "15m", "2h", "1d" into seconds.
+pub fn parse_duration(text: &str) -> Result<u64> {
+    let t = text.trim();
+    let (num, mult) = match t.chars().last() {
+        Some('s') => (&t[..t.len() - 1], 1),
+        Some('m') => (&t[..t.len() - 1], 60),
+        Some('h') => (&t[..t.len() - 1], 3600),
+        Some('d') => (&t[..t.len() - 1], 86400),
+        Some(c) if c.is_ascii_digit() => (t, 1),
+        _ => bail!("bad duration '{text}' (use 90s, 15m, 2h or 1d)"),
+    };
+    let n: u64 = num
+        .trim()
+        .parse()
+        .map_err(|_| anyhow::anyhow!("bad duration '{text}' (use 90s, 15m, 2h or 1d)"))?;
+    Ok(n * mult)
+}
+
 pub fn expand_tilde(p: &str) -> PathBuf {
     if p == "~" {
         return home_dir();
@@ -224,6 +256,17 @@ pub fn validate_name(name: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn durations() {
+        assert_eq!(parse_duration("90").unwrap(), 90);
+        assert_eq!(parse_duration("90s").unwrap(), 90);
+        assert_eq!(parse_duration("15m").unwrap(), 900);
+        assert_eq!(parse_duration("2h").unwrap(), 7200);
+        assert_eq!(parse_duration("1d").unwrap(), 86400);
+        assert!(parse_duration("x").is_err());
+        assert!(parse_duration("").is_err());
+    }
+
     use super::*;
 
     #[test]

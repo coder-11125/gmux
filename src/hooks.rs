@@ -16,6 +16,7 @@ pub const EVENTS: &[&str] = &[
     "session-end",
     "session-merge",
     "session-discard",
+    "session-waiting",
     "pane-create",
     "pane-kill",
     "window-create",
